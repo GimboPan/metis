@@ -251,6 +251,51 @@ def build_msg(message_id=None):
     return write_cfb(tree)
 
 
+DELAY_NOTICE_LINES = [
+    "DELAY NOTICE  -  Pelican Freight (fictional)",
+    "Shipment AKL1234567   Your ref: PO 7408251",
+    "Port of loading: Port Kestrel",
+    "Port of discharge: Auckland",
+    "Leg 1  Port Kestrel -> Singapore   ETD 02 Sep 2026   ETA 14 Sep 2026",
+    "Leg 2  Singapore -> Auckland   ETD 19 Sep 2026   ETA 06 Oct 2026 (was 28 Sep 2026)",
+    "Reason: connecting vessel omitted the Singapore call; cargo rolled to the next sailing.",
+]
+
+
+def build_delay_notice_eml():
+    """forwarder mail whose only ETA is inside a multi-leg delay-notice PDF"""
+    m = EmailMessage()
+    m["From"] = "Ops <ops@pelican-freight.example>"
+    m["To"] = "planning@buyer.example"
+    m["Date"] = "Fri, 11 Sep 2026 08:00:00 +0000"
+    m["Message-ID"] = "<delay-AKL1234567.20260911@pelican-freight.example>"
+    m["Subject"] = "Delay notice - your ref PO 7408251"
+    m.set_content("Please see the attached delay notice for your shipment.\nYour ref: PO 7408251\n")
+    m.add_attachment(minimal_pdf(DELAY_NOTICE_LINES), maintype="application", subtype="pdf",
+                     filename="delay-notice-AKL1234567.pdf")
+    return m.as_bytes(policy=SMTP)
+
+
+def build_long_thread_eml():
+    """a reply on top of ~20,000 characters of quoted Outlook history (old dates, another PO)"""
+    m = EmailMessage()
+    m["From"] = "Dispatch Desk <dispatch@kestrel.example>"
+    m["To"] = "planning@buyer.example"
+    m["Date"] = "Tue, 18 Aug 2026 14:19:09 +0000"
+    m["Message-ID"] = "<long-thread-7408251.20260818@kestrel.example>"
+    m["Subject"] = "RE: Order 7408251"
+    hist, i = "", 0
+    while len(hist) < 20000:
+        hist += (f"\nFrom: Dispatch Desk <dispatch@kestrel.example>\nSent: Monday, {1 + i % 28} June 2026 09:00\n"
+                 f"To: Planning Team <planning@buyer.example>\nSubject: RE: Order 7408251\n\n"
+                 f"Earlier note {i}: order 7409762 was expected {1 + i % 28}/06/2026. "
+                 + "Background about pallet labels and packaging. " * 8 + "\n")
+        i += 1
+    m.set_content("Dear Planning Team\n\nOrder 7408251 is ready for collection.\n\nBest regards,\n"
+                  "Dispatch Desk\n" + hist)
+    return m.as_bytes(policy=SMTP)
+
+
 if __name__ == "__main__":
     for name, data in (("mail_ready_kestrel.eml", build_eml()),
                        ("mail_htmlonly_kestrel.eml", build_html_only()),
@@ -258,7 +303,9 @@ if __name__ == "__main__":
                        ("mail_ready_docs_kestrel.eml", build_docs_eml()),
                        ("mail_ready_multi_kestrel.eml", build_multi_eml()),
                        ("mail_forwarder_booking.eml", build_forwarder_eml()),
-                       ("mail_outgoing_po.eml", build_own_po_eml())):
+                       ("mail_outgoing_po.eml", build_own_po_eml()),
+                       ("mail_forwarder_delay_notice.eml", build_delay_notice_eml()),
+                       ("mail_long_thread_kestrel.eml", build_long_thread_eml())):
         with open(os.path.join(SAMPLES, name), "wb") as f:
             f.write(data)
         print(f"wrote samples/{name} ({len(data)} bytes)")

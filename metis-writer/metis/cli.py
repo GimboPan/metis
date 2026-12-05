@@ -56,6 +56,10 @@ def _doc_summary(d):
         bits.append(f"{f['gross_kg']} kg")
     if f.get("total") is not None:
         bits.append(f"{f.get('currency') or ''} {f['total']}".strip())
+    if f.get("destination") or f.get("legs"):
+        bits.append(f"{len(f.get('legs', []))} legs, destination {f.get('destination') or '?'}")
+        de = f.get("destination_eta")
+        bits.append(f"destination ETA {de['iso']} (line {de['line_no']})" if de else f"no ETA taken: {f.get('problem')}")
     if f.get("terms_days"):
         bits.append(f"net {f['terms_days']}")
     for k in ("invoice_date", "due_date"):
@@ -86,9 +90,16 @@ def cmd_intake(a):
                   + (f"  transit={ex.transit}" if ex.transit else ""))
         print(f"  supplier={ex.supplier_id}  type={ex.message_type}  "
               f"ref={'+'.join(ex.refs) or ex.line_ref}  date={ex.promised_date}  qty={ex.qty}")
+        th = ex.evidence.get("thread") or {}
+        if th.get("quoted_history_not_read"):
+            print(f"  read the newest message only ({th['newest_message_chars']:,} chars); "
+                  f"quoted history not read: {th['quoted_history_not_read']:,} chars")
+        if ex.evidence.get("eta"):
+            print(f"  eta from: {ex.evidence['eta']}")
         for d in ex.documents:
             print(f"  doc: {d['filename']} -> {d['kind']}"
-                  + ("" if d["read"] else " (not read)") + _doc_summary(d))
+                  + ("" if d["read"] else " (not read)")
+                  + (f" ({d['read_note']})" if d.get("read_note") else "") + _doc_summary(d))
         if ex.party != "own":
             print(f"  min confidence: {ex.min_confidence}")
         for r in ex.reasons:

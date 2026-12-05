@@ -306,7 +306,7 @@ $('btnIntake').addEventListener('click', async () => {
   $('intakeResult').textContent = '处理中…';
   try {
     const r = await api('/api/intake', { body: JSON.stringify({ text }) });
-    $('intakeResult').textContent = `${r.engine} · ${r.autoCount} 行自动写回` + (r.alerts.length ? ` · ${r.alerts.length} 项进队列` : '');
+    $('intakeResult').textContent = r.unprocessed ? `未处理 · ${r.reason} ${r.route}` : `${r.engine} · ${r.autoCount} 行自动写回` + (r.alerts.length ? ` · ${r.alerts.length} 项进队列` : '');
     await refresh();
   } catch (e) { $('intakeResult').textContent = '出错:' + e.message; }
   $('btnIntake').disabled = false;

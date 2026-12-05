@@ -82,38 +82,52 @@ def pdf_reader_available() -> bool:
         return False
 
 
-def pdf_text(raw: bytes, max_pages: int = 20) -> str:
-    """Text of a PDF via the optional pdfplumber, else "". A PDF it cannot
-    open (damaged, encrypted, not really a PDF) also gives "" — the attachment
-    then simply counts as unread, it never stops the mail."""
+MAX_PDF_PAGES = 50
+
+
+def pdf_text(raw: bytes, max_pages: int = MAX_PDF_PAGES) -> str:
+    return pdf_read(raw, max_pages)[0]
+
+
+def pdf_read(raw: bytes, max_pages: int = MAX_PDF_PAGES):
+    """(text, note) of a PDF via the optional pdfplumber. note is None when the
+    whole document was read; otherwise it says what was NOT read — a PDF past
+    the page cap is never cut silently. A PDF it cannot open (damaged,
+    encrypted, not really a PDF, no pdfplumber) gives "" and a note: the
+    attachment counts as unread, it never stops the mail."""
     try:
         import pdfplumber
     except ImportError:
-        return ""
+        return "", "PDF not read: pdfplumber is not installed"
     logging.getLogger("pdfminer").setLevel(logging.ERROR)
     try:
         with pdfplumber.open(io.BytesIO(raw)) as pdf:
-            return "\n".join((p.extract_text() or "") for p in pdf.pages[:max_pages]).strip()
+            total = len(pdf.pages)
+            text = "\n".join((p.extract_text() or "") for p in pdf.pages[:max_pages]).strip()
+            note = (f"only the first {max_pages} of {total} PDF pages were read"
+                    if total > max_pages else None)
+            return text, note
     except Exception:   # pdfminer raises a zoo of its own types on bad input
-        return ""
+        return "", "PDF could not be opened (damaged, encrypted or not a PDF)"
 
 
 def _attachment_text(ctype, name, raw_or_part):
-    """text for a non-inline attachment; raw_or_part is bytes (.msg) or a MIME part."""
+    """(text, note) for a non-inline attachment; raw_or_part is bytes (.msg) or
+    a MIME part. note says what was not read (see pdf_read), else None."""
     is_pdf = ctype == "application/pdf" or (name or "").lower().endswith(".pdf")
     if isinstance(raw_or_part, (bytes, bytearray)):
         if is_pdf:
-            return pdf_text(bytes(raw_or_part))
+            return pdf_read(bytes(raw_or_part))
         if ctype.startswith("text/") or re.search(r"\.(txt|csv)$", name or "", re.I):
-            return bytes(raw_or_part).decode("utf-8", "replace")
-        return ""
+            return bytes(raw_or_part).decode("utf-8", "replace"), None
+        return "", None
     part = raw_or_part
     if is_pdf:
-        return pdf_text(part.get_payload(decode=True) or b"")
+        return pdf_read(part.get_payload(decode=True) or b"")
     if part.get_content_maintype() == "text":
         text = _decode_text_part(part)
-        return html_to_text(text) if ctype == "text/html" else text
-    return ""
+        return (html_to_text(text) if ctype == "text/html" else text), None
+    return "", None
 
 
 # ---------------------------------------------------------------- .eml
@@ -142,12 +156,12 @@ def read_eml(data: bytes) -> dict:
             continue
         ctype = att.get_content_type()
         name = att.get_filename() or ("attached-message.eml" if ctype == "message/rfc822" else "unnamed")
-        text = _attachment_text(ctype, name, att)
+        text, note = _attachment_text(ctype, name, att)
         raw = att.get_payload(decode=True) if ctype != "message/rfc822" else None
         if raw is None:
             raw = att.as_bytes()
         attachments.append({"filename": name, "content_type": ctype, "text": text,
-                            "sha256": hashlib.sha256(raw).hexdigest()})
+                            "read_note": note, "sha256": hashlib.sha256(raw).hexdigest()})
 
     return {"subject": str(m["Subject"] or "").strip(),
             "sender": str(m["From"] or "").strip(),
@@ -319,9 +333,9 @@ def read_msg(data: bytes) -> dict:
         if content_id and (ctype.startswith("image/") or re.search(r"\.(png|jpe?g|gif)$", fname, re.I)):
             continue      # inline signature image
         raw = ap.get("3701") if isinstance(ap.get("3701"), bytes) else b""
-        text = _attachment_text(ctype, fname, raw)
+        text, note = _attachment_text(ctype, fname, raw)
         attachments.append({"filename": fname, "content_type": ctype or "application/octet-stream",
-                            "text": text, "sha256": hashlib.sha256(raw).hexdigest()})
+                            "text": text, "read_note": note, "sha256": hashlib.sha256(raw).hexdigest()})
 
     # PR_INTERNET_MESSAGE_ID, else the Message-ID line of the transport headers
     message_id = p.get("1035") if isinstance(p.get("1035"), str) else None

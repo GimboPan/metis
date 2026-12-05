@@ -260,3 +260,31 @@ the dashboard's `Engine.intake` in `app/lib/ai.js`, a separate parser):
 - **RDD is ours.** "RDD-19/10" (or "requested by …") is the buyer's requested
   date quoted back. It is not an item code, never a supplier promise, and with
   no year it stays raw (`iso: null`). Kept as `buyer_requested_dates`.
+
+## Long mail and attachment evidence (added 2026-12-06)
+
+- **Long threads.** Only the newest message of a thread is evidence (as
+  before). The writer now records how much quoted history it did *not* read
+  (`thread` in provenance; the CLI prints it), so a long thread is never cut
+  silently. The dashboard (`Engine.intake`) used to refuse any paste over
+  16,000 characters with an error and keep nothing. Now, if the newest message
+  fits, only that is read and the unread history is reported. If the newest
+  message alone is over 16,000 characters, nothing is read or guessed from a
+  cut-off part: the mail is logged as **not processed** (document, inbox row
+  `not_processed`, an alert with the reason, and the manual route: read it, or
+  paste just the reply that matters).
+- **Delay notices** (`documents.py`, kind `transport_schedule`): a
+  multi-leg delay or arrival notice is read leg by leg. The ETA taken is the
+  one at the stated destination port (`Port of discharge` / `Final
+  destination`): never a transhipment leg's, never an old "(was …)" value. It
+  keeps its source (`eta_source`: file, line number, the line itself). No
+  destination, no ETA at it, a D/M-vs-M/D date, two different destination
+  ETAs, or a mail that disagrees with the notice: all go to a human, with
+  that reason. A supplier's (not a forwarder's) delay notice moves the
+  arrival, not the promise, so it goes to a human with the ETA it states.
+- **PDF page cap.** PDFs are read up to 50 pages. A longer one is flagged
+  ("only the first 50 of N pages were read") and goes to a human. It is never
+  treated as fully read.
+- Samples: `samples/mail_forwarder_delay_notice.eml` and
+  `samples/mail_long_thread_kestrel.eml` (fictional; regenerate with
+  `tests/build_samples.py`).

@@ -1211,5 +1211,164 @@ class BusinessRules(unittest.TestCase):
         self.assertEqual(prov["buyer_requested_dates"][0]["iso"], "2026-10-19")
 
 
+PDF_OK = __import__("metis.mailreader", fromlist=["x"]).pdf_reader_available()
+
+DELAY_NOTICE = [
+    "DELAY NOTICE  -  Pelican Freight (fictional)",
+    "Shipment AKL1234567   Your ref: PO 7408251",
+    "Port of loading: Port Kestrel",
+    "Port of discharge: Auckland",
+    "Leg 1  Port Kestrel -> Singapore   ETD 02 Sep 2026   ETA 14 Sep 2026",
+    "Leg 2  Singapore -> Auckland   ETD 19 Sep 2026   ETA 06 Oct 2026 (was 28 Sep 2026)",
+    "Reason: connecting vessel omitted the Singapore call; cargo rolled to the next sailing.",
+]
+
+
+def _thread_history(n):
+    """fictional Outlook-quoted history, ~n chars, full of OLD dates and another PO"""
+    h, i = "", 0
+    while len(h) < n:
+        h += (f"\nFrom: Dispatch Desk <dispatch@kestrel.example>\nSent: Monday, {1 + i % 28} June 2026 09:00\n"
+              f"To: Planning Team <planning@buyer.example>\nSubject: RE: Order 7408251\n\n"
+              f"Earlier note {i}: order 7409762 was expected {1 + i % 28}/06/2026. "
+              + "Background about pallet labels and packaging. " * 8 + "\n")
+        i += 1
+    return h
+
+
+class LongMailAndEvidence(unittest.TestCase):
+    """Fix 3 (Codex acceptance, 2026-12): a thread over 16,000 characters and a
+    multi-leg delay notice PDF. Nothing is truncated silently, the ETA taken is
+    the DESTINATION port's, it carries its source line, and no date is guessed."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.st = seed.build(os.path.join(self.tmp, "t.db"))
+
+    def tearDown(self):
+        self.st.close()
+
+    def _booked(self, lid="KES-7408251"):
+        for kind, payload in (("ready_for_collection", {"ready_date": "2026-08-18"}),
+                              ("booked", {"etd": "2026-09-02"})):
+            self.st.approve(self.st.propose(lid, kind, payload, {"source": "unit"}, NOW), "Gimbo", NOW)
+
+    def _fwd_mail(self, pdf_lines, body="Please see the attached delay notice for your shipment.\n"
+                                         "Your ref: PO 7408251", name="delay-notice-AKL1234567.pdf"):
+        from email.message import EmailMessage
+        from email.policy import SMTP
+        sys.path.insert(0, HERE)
+        from pdf_writer import minimal_pdf
+        m = EmailMessage()
+        m["From"] = "Ops <ops@pelican-freight.example>"
+        m["To"] = "planning@buyer.example"
+        m["Date"] = "Fri, 11 Sep 2026 08:00:00 +0000"
+        m["Subject"] = "Delay notice - your ref PO 7408251"
+        m.set_content(body)
+        m.add_attachment(minimal_pdf(pdf_lines), maintype="application", subtype="pdf", filename=name)
+        path = os.path.join(self.tmp, "fwd.eml")
+        with open(path, "wb") as f:
+            f.write(m.as_bytes(policy=SMTP))
+        e = parse_file(path)
+        return intake.run_intake(self.st, e, e["date"], source_name="fwd.eml")
+
+    # 88. the destination-port ETA, not the transhipment leg's or the old value, with its source line
+    @unittest.skipUnless(PDF_OK, "pdfplumber not installed")
+    def test_delay_pdf_takes_destination_eta_with_source(self):
+        self._booked()
+        res = self._fwd_mail(DELAY_NOTICE)
+        self.assertFalse(res["unmatched"], res["reason"])
+        ev = self.st.event(res["proposals"][0])
+        self.assertEqual((ev["kind"], json.loads(ev["payload"])), ("transit_update", {"eta": "2026-10-06"}))
+        prov = json.loads(ev["provenance"])
+        self.assertIn("delay-notice-AKL1234567.pdf line 6", prov["eta_source"])
+        self.assertIn("(destination Auckland)", prov["eta_source"])
+        doc = next(d for d in prov["documents"] if d["kind"] == "transport_schedule")
+        self.assertEqual([(l["to"], l["eta"]["iso"]) for l in doc["fields"]["legs"]],
+                         [("Singapore", "2026-09-14"), ("Auckland", "2026-10-06")])
+        self.assertEqual(self.st.line("KES-7408251")["eta"], None)          # still a draft
+
+    # 89. a destination ETA that could be D/M or M/D is not guessed
+    @unittest.skipUnless(PDF_OK, "pdfplumber not installed")
+    def test_delay_pdf_ambiguous_eta_goes_to_human(self):
+        self._booked()
+        lines = DELAY_NOTICE[:5] + ["Leg 2  Singapore -> Auckland   ETD 19 Sep 2026   ETA 06/10/2026"]
+        res = self._fwd_mail(lines)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("could be D/M or M/D", res["reason"])
+        self.assertEqual(self.st.events(state="draft"), [])
+
+    # 90. no destination port -> no leg's ETA is ours; the buyer is told why
+    @unittest.skipUnless(PDF_OK, "pdfplumber not installed")
+    def test_delay_pdf_without_destination_goes_to_human(self):
+        self._booked()
+        res = self._fwd_mail([l for l in DELAY_NOTICE if not l.startswith("Port of discharge")])
+        self.assertTrue(res["unmatched"])
+        self.assertIn("states no destination port", res["reason"])
+        self.assertIn("delay-notice-AKL1234567.pdf", res["reason"])
+
+    # 91. the mail and the notice disagree on the ETA -> a human
+    @unittest.skipUnless(PDF_OK, "pdfplumber not installed")
+    def test_mail_and_notice_disagree(self):
+        self._booked()
+        res = self._fwd_mail(DELAY_NOTICE, body="Revised ETA 30 Sep 2026, see attached delay notice.\n"
+                                                "Your ref: PO 7408251")
+        self.assertTrue(res["unmatched"])
+        self.assertIn("mail says ETA 2026-09-30 but delay-notice-AKL1234567.pdf line 6", res["reason"])
+
+    # 92. a PDF read only in part is flagged, never treated as read
+    def test_partly_read_pdf_is_flagged(self):
+        e = _kestrel("Order 7408251 is ready for collection.")
+        e["attachments"] = [{"filename": "PL20451.pdf", "text": "PACKING LIST\nPO 7408251",
+                             "read_note": "only the first 50 of 64 PDF pages were read"}]
+        res = intake.run_intake(self.st, e, NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("PL20451.pdf: only the first 50 of 64 PDF pages were read", res["reason"])
+        from metis import mailreader
+        if PDF_OK:
+            sys.path.insert(0, HERE)
+            from pdf_writer import minimal_pdf
+            text, note = mailreader.pdf_read(minimal_pdf(["page one"]), max_pages=0)
+            self.assertEqual(note, "only the first 0 of 1 PDF pages were read")
+
+    # 93. a supplier's delay notice moves the arrival, not the promise: a human, told what it says
+    @unittest.skipUnless(PDF_OK, "pdfplumber not installed")
+    def test_supplier_delay_notice_goes_to_human_with_its_eta(self):
+        sys.path.insert(0, HERE)
+        from pdf_writer import minimal_pdf
+        from metis.mailreader import pdf_text
+        e = _kestrel("Order 7408251 is delayed, please see the attached schedule.")
+        e["attachments"] = [{"filename": "revised-schedule.pdf", "text": pdf_text(minimal_pdf(DELAY_NOTICE))}]
+        res = intake.run_intake(self.st, e, NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("destination ETA 06 Oct 2026 (Auckland, line 6)", res["reason"])
+        self.assertEqual(self.st.events(), [])
+
+    # 94. a thread over 16,000 characters: the newest reply is read, the quoted history is
+    #     reported (not silently dropped) and its old dates / other PO change nothing
+    def test_long_thread_reads_newest_and_reports_history(self):
+        from email.message import EmailMessage
+        from email.policy import SMTP
+        m = EmailMessage()
+        m["From"] = "Dispatch Desk <dispatch@kestrel.example>"
+        m["To"] = "planning@buyer.example"
+        m["Date"] = "Tue, 18 Aug 2026 14:19:09 +0000"
+        m["Subject"] = "RE: Order 7408251"
+        body = "Dear Planning Team\n\nOrder 7408251 is ready for collection.\n\nBest regards,\nDispatch Desk\n"
+        m.set_content(body + _thread_history(20000))
+        path = os.path.join(self.tmp, "long.eml")
+        with open(path, "wb") as f:
+            f.write(m.as_bytes(policy=SMTP))
+        e = parse_file(path)
+        self.assertGreater(len(e["body"]), 16000)
+        res = intake.run_intake(self.st, e, e["date"])
+        self.assertFalse(res["unmatched"], res["reason"])
+        ev = self.st.event(res["proposals"][0])
+        self.assertEqual((ev["line_id"], ev["kind"]), ("KES-7408251", "ready_for_collection"))
+        th = json.loads(ev["provenance"])["thread"]
+        self.assertGreater(th["quoted_history_not_read"], 16000)
+        self.assertEqual(th["chars"], th["newest_message_chars"] + th["quoted_history_not_read"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

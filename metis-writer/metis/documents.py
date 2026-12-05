@@ -26,6 +26,7 @@ PACKING_LIST = "packing_list"
 INVOICE = "invoice"
 COC = "coc"
 PURCHASE_ORDER = "purchase_order"
+SCHEDULE = "transport_schedule"     # a forwarder's / carrier's delay or arrival notice (Fix 3)
 OTHER = "other"
 
 # shipping documents: their PO refs are cross-checked against the mail
@@ -38,6 +39,7 @@ _FILENAME_KINDS = [
     (INVOICE, r"(?:^|[^a-z])inv[\s_\-#]*\d|invoice"),
     (COC, r"(?:^|[^a-z])(?:coc|cofc|coa)(?:[^a-z]|$)|certificate|conformance|conformity"),
     (PURCHASE_ORDER, r"(?:^|[^a-z])po[\s_\-#]*\d|purchase[\s_\-]*order"),
+    (SCHEDULE, r"delay|schedule|arrival[\s_\-]*notice|revised[\s_\-]*eta|sailing"),
 ]
 _HEADER_KINDS = [
     (ORDER_ACK, r"order\s+(?:confirmation|acknowledge?ment)|sales\s+order\s+confirmation"),
@@ -45,6 +47,7 @@ _HEADER_KINDS = [
     (INVOICE, r"(?:commercial\s+|tax\s+|pro-?forma\s+)?invoice"),
     (COC, r"certificate\s+of\s+(?:conformance|conformity|compliance|analysis)"),
     (PURCHASE_ORDER, r"purchase\s+order"),
+    (SCHEDULE, r"delay\s+notice|revised\s+(?:schedule|eta|sailing)|schedule\s+change|arrival\s+notice|sailing\s+schedule"),
 ]
 
 
@@ -246,6 +249,67 @@ def _coc(att, text, prof):
             "manufactured": _labelled_date(text, r"(?:date\s+of\s+)?manufacture(?:d)?(?:\s+date)?|mfg\.?(?:\s+date)?")}
 
 
+_PORT = r"([A-Z][A-Za-z.'\-]*(?:[ \t][A-Z][A-Za-z.'\-]*){0,3})"
+_DEST = re.compile(r"\b(?:port\s+of\s+discharge|final\s+destination|destination(?:\s+port)?|POD)\b\s*[:\-]\s*"
+                   + _PORT, re.I)
+_LEG = re.compile(_PORT + r"\s*(?:->|→|=>|\bto\b)\s*" + _PORT, re.I)
+_OLD = re.compile(r"\((?:was|prev(?:iously)?|orig(?:inally)?|old)[^)]*\)|\b(?:was|previously|originally)\s+"
+                  + DATE_TOKEN, re.I)
+
+
+def _same_port(a, b):
+    return re.sub(r"[^a-z]", "", (a or "").lower()) == re.sub(r"[^a-z]", "", (b or "").lower())
+
+
+def _schedule(att, text, prof):
+    """A delay / arrival notice with several legs. What matters to the buyer is
+    the ETA at OUR destination port: never the first leg's ETA (a transhipment
+    port), never an old value "(was …)". Every date keeps its source line.
+    destination_eta is set only when the document agrees with itself; else
+    `problem` says why a human must read it. Dates are never guessed: a D/M vs
+    M/D token stays raw (read_date)."""
+    dest_m = _DEST.search(text)
+    dest = dest_m.group(1).strip() if dest_m else None
+    legs, cands = [], []
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = _OLD.sub(" ", raw)
+        etd = re.search(r"\bETD\b\s*[:\-]?\s*(" + DATE_TOKEN + ")", line, re.I)
+        eta = re.search(r"\bETA\b\s*[:\-]?\s*(" + DATE_TOKEN + ")", line, re.I)
+        leg = _LEG.search(line.split("ETD")[0].split("ETA")[0]) if (etd or eta) else None
+        if leg:
+            item = {"from": leg.group(1).strip(), "to": leg.group(2).strip(),
+                    "etd": read_date(etd.group(1)) if etd else None,
+                    "eta": read_date(eta.group(1)) if eta else None,
+                    "line_no": n, "line": raw.strip()}
+            legs.append(item)
+            if dest and item["eta"] and _same_port(item["to"], dest):
+                cands.append((item["eta"], n, raw.strip()))
+            continue
+        # "Destination ETA: 3 Oct 2026" / "ETA Auckland: 3 Oct 2026"
+        lab = re.search(r"\b(?:destination|final|POD)\s+ETA\b[^\d]*?(" + DATE_TOKEN + ")", line, re.I)
+        if not lab and dest:
+            lab = re.search(r"\bETA\s+(?:at\s+)?" + re.escape(dest) + r"\b\s*[:\-]?\s*(" + DATE_TOKEN + ")",
+                            line, re.I)
+        if lab:
+            cands.append((read_date(lab.group(1)), n, raw.strip()))
+    fields = {"po_refs": doc_po_refs(text, prof) if prof else [], "destination": dest,
+              "legs": legs, "destination_eta": None, "problem": None}
+    if not dest:
+        fields["problem"] = "the notice states no destination port, so no leg's ETA can be taken as ours"
+    elif not cands:
+        fields["problem"] = f"no ETA at the destination ({dest}) could be found"
+    elif any(c[0]["iso"] is None for c in cands):
+        bad = next(c for c in cands if c[0]["iso"] is None)
+        fields["problem"] = f"destination ETA '{bad[0]['raw']}' (line {bad[1]}) could be D/M or M/D"
+    elif len({c[0]["iso"] for c in cands}) > 1:
+        fields["problem"] = ("the notice gives different destination ETAs: "
+                             + ", ".join(f"{c[0]['raw']} (line {c[1]})" for c in cands))
+    else:
+        eta, n, raw = cands[0]
+        fields["destination_eta"] = {"iso": eta["iso"], "raw": eta["raw"], "line_no": n, "line": raw}
+    return fields
+
+
 def parse(att, prof=None):
     """One attachment -> {filename, kind, read, fields}. `read` is False when the
     attachment carried no text (binary we could not or did not read)."""
@@ -259,6 +323,11 @@ def parse(att, prof=None):
             fields = _invoice(att, text, prof)
         elif kind == COC:
             fields = _coc(att, text, prof)
+        elif kind == SCHEDULE:
+            fields = _schedule(att, text, prof)
         elif kind in (ORDER_ACK, PURCHASE_ORDER):
             fields = {"po_refs": doc_po_refs(text, prof)}
-    return {"filename": att.get("filename"), "kind": kind, "read": bool(text), "fields": fields}
+    out = {"filename": att.get("filename"), "kind": kind, "read": bool(text), "fields": fields}
+    if att.get("read_note"):
+        out["read_note"] = att["read_note"]
+    return out

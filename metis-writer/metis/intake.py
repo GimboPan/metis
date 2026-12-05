@@ -187,6 +187,10 @@ def _run(store, email, now, source_name, msg_key):
         "message_type": ex.message_type,
         "raw_ref": ex.line_ref,
         "raw_date_source": ex.evidence.get("date"),
+        # where a forwarder's ETA came from: the mail, or a notice's own line
+        "eta_source": ex.evidence.get("eta"),
+        # only the newest message is read; the size of what was left unread
+        "thread": ex.evidence.get("thread"),
         "observed_qty": ex.qty,          # recorded, NOT written to state
         # typed attachments (packing list lines/weights, invoice terms/due
         # date, COC lots/expiry): observed facts for the receipt/invoice ring,

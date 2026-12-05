@@ -207,6 +207,29 @@ def _detect_type(parts):
     return best, round(0.5 + 0.5 * scores[best] / total, 2)
 
 
+def _history(ex, email):
+    """Only the newest message of a thread is evidence. How much quoted history
+    was left unread is recorded, so a long thread is never cut silently."""
+    body = email.get("body", "") or ""
+    latest = _latest_message(body)
+    ex.evidence["thread"] = {"chars": len(body), "newest_message_chars": len(latest),
+                             "quoted_history_not_read": len(body) - len(latest)}
+
+
+def _unread_parts(ex):
+    """A document read only in part is never treated as read: the reviewer is
+    told which file and what was skipped. (A PDF with no text at all stays
+    'not read' as before — only a PARTIAL read can mislead.)"""
+    for d in ex.documents:
+        note = d.get("read_note") or ""
+        if note.startswith("only the first"):
+            ex.flag(f"attachment {d['filename']}: {note} — open it; nothing was guessed from the rest")
+
+
+def _schedule_docs(ex):
+    return [d for d in ex.documents if d["kind"] == documents.SCHEDULE]
+
+
 def _requested_dates(ex, where, text, prof):
     """Record and blank out the buyer's requested dates ("RDD-19/10", "requested
     by 20/08/2026"). With no year the ISO date stays None: the uncertainty is
@@ -368,6 +391,7 @@ def extract(email):
     docs = [documents.parse(a, prof) for a in email.get("attachments", [])]
     parts = _all_text(email, docs)
     ex = Extraction(supplier_id=sid, documents=docs)
+    _history(ex, email)
     if not prof:
         ex.confidence["supplier"] = 0.0
         ex.flag("unknown supplier — no profile matched")
@@ -471,6 +495,13 @@ def extract(email):
         ex.qty = int(qm.group(1))
         ex.confidence["qty"] = 0.7
 
+    for d in _schedule_docs(ex):
+        f = d["fields"]
+        said = (f"destination ETA {f['destination_eta']['raw']} ({f['destination']}, line "
+                f"{f['destination_eta']['line_no']})" if f.get("destination_eta") else f.get("problem"))
+        ex.flag(f"attached transport schedule {d['filename']}: {said} — a delay notice moves the "
+                f"arrival, not the supplier's promise date; a human decides")
+    _unread_parts(ex)
     return ex
 
 
@@ -573,6 +604,7 @@ def _extract_forwarder(email, fid, fprof):
         sid = _supplier_from_refs(text)
         prof, inferred = profiles.get(sid), True
     ex = Extraction(supplier_id=sid, party="forwarder", forwarder_id=fid)
+    _history(ex, email)
     ex.documents = [documents.parse(a, prof) for a in email.get("attachments", [])]
     if not prof:
         ex.confidence["supplier"] = 0.0
@@ -607,10 +639,42 @@ def _extract_forwarder(email, fid, fprof):
         ex.confidence["ref"] = 0.75
 
     _labelled_dates(ex, text, fprof.get("date_format", "DMY"))
+    if ex.transit.get("eta"):
+        ex.evidence["eta"] = "subject/body (labelled)"
+    _schedule_eta(ex)
     b = _BOOKING_REF.search(text)
     if b:
         ex.transit["booking_ref"] = re.sub(r"\s+", "", b.group(1)).upper()
+    _unread_parts(ex)
     return ex
+
+
+def _schedule_eta(ex):
+    """Fix 3: the destination-port ETA from an attached delay / arrival notice
+    (documents._schedule), with the line it came from. Used only when the mail
+    body gives no ETA of its own; a disagreement, or a notice that can't name
+    one destination ETA, goes to a human with the notice's own reason."""
+    for d in _schedule_docs(ex):
+        f = d["fields"]
+        if not d["read"]:
+            ex.flag(f"attached notice {d['filename']} could not be read "
+                    f"({d.get('read_note') or 'no text'}) — open it")
+            continue
+        if f.get("po_refs") and ex.refs and not set(f["po_refs"]) & set(ex.refs):
+            ex.flag(f"{d['filename']} is about PO {', '.join(f['po_refs'])}, not the mail's "
+                    f"{', '.join(ex.refs)}")
+            continue
+        de = f.get("destination_eta")
+        if not de:
+            ex.flag(f"{d['filename']}: {f['problem']} — needs a human")
+            continue
+        if ex.transit.get("eta") and ex.transit["eta"] != de["iso"]:
+            ex.flag(f"mail says ETA {ex.transit['eta']} but {d['filename']} line {de['line_no']} "
+                    f"says destination ETA {de['iso']}")
+            continue
+        ex.transit["eta"] = de["iso"]
+        ex.evidence["eta"] = (f"attachment:{d['filename']} line {de['line_no']}: "
+                              f"\"{de['line']}\" (destination {f['destination']})")
 
 
 _NEW_PO = re.compile(r"\bnew\s+(?:po|order)\b|\bpurchase\s+order\b|"

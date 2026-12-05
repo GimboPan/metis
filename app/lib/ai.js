@@ -65,8 +65,24 @@ function deliveriesByPo(rows,refs){
   }
   return {byPo,ambiguous};
 }
+// The newest message of a pasted thread, and how much quoted history follows it. Quoted
+// history is old evidence: it is never read, and the caller reports that it was not.
+// Thread markers: "On … wrote:", "-----Original Message-----", or an Outlook "From:/Sent:" block
+// after the newest message has started (a paste may itself begin with Subject:/From: headers).
+export function splitThread(text){
+  const t=text.replace(/\r\n/g,'\n');const rows=t.split('\n');
+  let started=false,cut=-1;
+  for(let i=0;i<rows.length;i++){
+    const r=rows[i].trim();
+    if(!started){if(r&&!/^(subject|from|to|cc|sent|date):/i.test(r))started=true;else continue;}
+    if(/^On .+wrote:$/i.test(r)||/^-+\s*Original Message\s*-+$/i.test(r)){cut=i;break;}
+    if(/^From:\s*\S/i.test(r)&&rows.slice(i+1,i+5).some(l=>/^(Sent|Date):\s*\S/i.test(l.trim()))){cut=i;break;}
+  }
+  const latest=cut<0?t:rows.slice(0,cut).join('\n');
+  return {latest,historyChars:cut<0?0:t.length-latest.length};
+}
 export async function extract(text) {
-  const full=text.replace(/\r\n/g,'\n').split(/\n(?:On .+wrote:|[- ]*Original Message[- ]*)/i)[0];
+  const full=splitThread(text).latest;
   // a "---ATTACHMENT: name---" section is a document: kept as evidence, never read as schedule lines
   const [mailPart,...attParts]=full.split(/\n-{3}\s*ATTACHMENT:\s*/i);
   const documents=attParts.map(a=>{const [name,...rest]=a.split('\n');return {kind:DOC_KIND(name+' '+rest.join(' ')),name:name.replace(/-{3}\s*$/,'').trim(),text:rest.join('\n').trim()};});

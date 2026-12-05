@@ -28,6 +28,20 @@ function commitIntake(data,key,engine){
       audit('supplier intake','intake:parsed',`${data.document_id} ${data.po_number||'unmatched'}: ${out.autoCount} automatic updates, ${out.alerts.length} review items`);
       return result;
 }
+const MAX_MESSAGE=16000;
+function recordUnprocessed(key,latestChars,historyChars){
+  const id=nextSeq('document_seq','DOC-',3);
+  const subject=(key.match(/^\s*Subject:\s*(.+)$/im)?.[1]||key.split('\n').find(l=>l.trim())||'').trim().slice(0,120);
+  const reason=`最新一封邮件 ${latestChars.toLocaleString('en')} 字符，超过 ${MAX_MESSAGE.toLocaleString('en')} 字符上限${historyChars?`（另有引用历史 ${historyChars.toLocaleString('en')} 字符）`:''}。Metis 没有读取，也没有截断后猜测，订单未改动。`;
+  const route='人工阅读原邮件；或只把需要处理的那一段回复（不超过 16,000 字符）粘贴后再送入。';
+  const extraction={schema_version:2,po_number:null,po_refs:[],deliveries:{},confirm_all:false,message_type:'not_processed',lines:[],documents:[],requested_dates:[],issues:[reason+' '+route],source_text:''};
+  const alert=addAlert({priority:'medium',title:`${id} 邮件过长，未自动处理`,source:'Supplier message',detail:`「${subject}」：${reason}`,recommendation:route,action:{type:'acknowledge',payload:{document_id:id,followup_kind:'not_processed'}}});
+  const result={extraction,engine:'not-processed',autoCount:0,alerts:[alert],notes:[],document_id:id,duplicate:false,unprocessed:true,reason,route};
+  q.run('INSERT INTO intake_documents(id,source_key,body,extracted,result) VALUES(?,?,?,?,?)',id,key,key,JSON.stringify(extraction),JSON.stringify(result));
+  q.run("INSERT INTO inbox(sim_date,channel,subject,body,status,engine,result) VALUES(?,'supplier_reply',?,?,'not_processed','not processed',?)",simDate(),id+' · '+subject,key,'未处理：'+reason);
+  audit('supplier intake','intake:not_processed',`${id} ${subject}: ${reason}`);
+  return result;
+}
 export const Engine = {
   async init({ world = 'simulation' } = {}) {
     await initDb();                                   // load sql.js + open DB (localStorage or fresh)
@@ -62,11 +76,17 @@ export const Engine = {
   receiptState() { return buildReceiptState(); },   // P2: Receipt & Settlement (7th view)
 
   async intake(text) {
-    if (typeof text !== 'string' || !text.trim() || text.length > 16000) throw new Error('请输入 1–16,000 字符的合成供应商回复。');
+    if (typeof text !== 'string' || !text.trim()) throw new Error('请输入合成供应商回复。');
     const key = text.replace(/\r\n/g,'\n').trim();
     const existing = q.get('SELECT * FROM intake_documents WHERE source_key=?',key);
     if (existing) return {...JSON.parse(existing.result),duplicate:true};
+    // Long threads: only the newest message is evidence. If it alone exceeds the limit, nothing is
+    // read or guessed from a truncated part — the mail is logged as NOT processed, with the reason
+    // and the manual route, so the buyer can see which mail is waiting and why.
+    const {latest,historyChars}=ai.splitThread(key);
+    if (latest.trim().length > MAX_MESSAGE) {const r=transaction(()=>recordUnprocessed(key,latest.trim().length,historyChars));persist();return r;}
     const {data,engine}=await ai.extract(key);
+    if (historyChars) data.notices=[...(data.notices||[]),`只读取最新一封（${latest.trim().length.toLocaleString('en')} 字符）；后面引用的往来记录 ${historyChars.toLocaleString('en')} 字符未读取，旧邮件不作为新证据。`];
     const output=transaction(()=>{
       return commitIntake(data,key,engine);
     });

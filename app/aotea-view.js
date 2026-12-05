@@ -27,15 +27,15 @@ export function renderDemo(){
  step=Number(getSetting('confirmation_demo_step',0));if(!$('mailText').value)$('mailText').value=cases[selected].text;
  state=Engine.state();
  
- $('documentCount').textContent=`${state.documents.length} 封已处理`;
+ {const notDone=state.documents.filter(d=>{try{return JSON.parse(d.result).unprocessed;}catch{return false;}}).length;$('documentCount').textContent=`${state.documents.length-notDone} 封已处理`+(notDone?` · ${notDone} 封未处理（见待办）`:'');}
  $('caseTabs').innerHTML=cases.map((c,i)=>`<button data-case="${i}" aria-pressed="${i===selected}">${esc(c.label)}</button>`).join('');
  $('caseTitle').textContent=cases[selected].label;
  $('sourceTag').textContent=selected<3?'合成样例':'新增合成补充';
  $('sourceNote').textContent=selected<3?'英文合成回复，用于演示 Metis 如何判断数量、价格和日期的变化。':'仅为展示补充信息后的处理路径而新增。以下 ETA 为合成数据，不代表任何供应商承诺。';
  const doc=currentDoc(),result=doc?JSON.parse(doc.result):null;
  const allAlerts=[...state.alerts.open,...state.alerts.recent];
- $('resultState').textContent=doc?`${doc.id} · 已识别`:'等待处理';
- $('extraction').innerHTML=result?`<div class="extracted"><header><strong>${esc(result.extraction.po_number||'订单未匹配')}</strong><span>${result.extraction.lines.length} 条供应信息</span></header>${result.extraction.lines.map(l=>`<div class="line-fields"><strong>${esc(l.ref)} × ${esc(l.qty??'数量待补')}</strong><span>${l.unit_price==null?'未提及价格':esc(l.currency)+' '+l.unit_price.toFixed(2)}</span>${l.ready_date&&!l.ship_date?`<span>备妥待提 · ${esc(l.ready_date)}（未发运）</span>`:`<span>ETD · ${esc(l.ship_date||'未提供')}</span>`}<span>ETA · ${esc(l.arrival_date||'未提供')}</span></div>`).join('')}${result.extraction.issues.length?`<p class="issue">${esc(result.extraction.issues.join(' '))}</p>`:''}${(result.extraction.requested_dates||[]).map(r=>`<p class="issue">${esc(r.raw)}：${esc(r.note)}</p>`).join('')}</div>`:`<div class="empty"><h3>这封回复会改变什么？</h3><p>先核对订单与物料，再区分价格、发货日和到货日。点击“送入 Metis”，查看实际规则引擎的结果。</p></div>`;
+ $('resultState').textContent=doc?`${doc.id} · ${result?.unprocessed?'未处理':'已识别'}`:'等待处理';
+ $('extraction').innerHTML=result?`<div class="extracted"><header><strong>${esc(result.extraction.po_number||'订单未匹配')}</strong><span>${result.extraction.lines.length} 条供应信息</span></header>${result.extraction.lines.map(l=>`<div class="line-fields"><strong>${esc(l.ref)} × ${esc(l.qty??'数量待补')}</strong><span>${l.unit_price==null?'未提及价格':esc(l.currency)+' '+l.unit_price.toFixed(2)}</span>${l.ready_date&&!l.ship_date?`<span>备妥待提 · ${esc(l.ready_date)}（未发运）</span>`:`<span>ETD · ${esc(l.ship_date||'未提供')}</span>`}<span>ETA · ${esc(l.arrival_date||'未提供')}</span></div>`).join('')}${result.extraction.issues.length?`<p class="issue">${esc(result.extraction.issues.join(' '))}</p>`:''}${(result.extraction.requested_dates||[]).map(r=>`<p class="issue">${esc(r.raw)}：${esc(r.note)}</p>`).join('')}${(result.extraction.notices||[]).map(n=>`<p class="issue">${esc(n)}</p>`).join('')}</div>`:`<div class="empty"><h3>这封回复会改变什么？</h3><p>先核对订单与物料，再区分价格、发货日和到货日。点击“送入 Metis”，查看实际规则引擎的结果。</p></div>`;
  const relevant=allAlerts.filter(a=>{const p=JSON.parse(a.action_payload||'{}');return p.po_id===cases[selected].po||p.document_id===doc?.id;});
  $('decisions').innerHTML=relevant.map(a=>{
   const p=JSON.parse(a.action_payload||'{}'),done=['done','dismissed'].includes(a.status),taken=a.status==='in_progress';
@@ -66,7 +66,7 @@ $('nextStep').onclick=()=>run(async()=>{
  if(step===8){selected=2;$('mailText').value=cases[2].text;const a=Engine.state().alerts.open.find(a=>JSON.parse(a.action_payload).followup_kind==='customer_impact');if(!a)throw Error('请先记录延期，建立客户影响事项。');if(a.status==='open')Engine.execAlert(a.id);Engine.recordFollowup(a.id,{note:'演示记录：评估部分先发及加急费用，待供应商和客户确认。',nextDate:'2026-06-18'});}
  step++;setSetting('confirmation_demo_step',String(step));persist();document.dispatchEvent(new Event('metis:updated'));
 });
-$('processMessage').onclick=()=>run(async()=>{const r=await Engine.intake($('mailText').value);notify(r.duplicate?'这封回复已处理，未重复修改订单。':`${r.document_id} 已处理：${r.autoCount} 条自动更新，${r.alerts.length} 项待审。`);});
+$('processMessage').onclick=()=>run(async()=>{const r=await Engine.intake($('mailText').value);notify(r.duplicate?'这封回复已处理，未重复修改订单。':r.unprocessed?`${r.document_id} 未处理：${r.reason}`:`${r.document_id} 已处理：${r.autoCount} 条自动更新，${r.alerts.length} 项待审。`);});
 $('restoreMessage').onclick=()=>choose(selected);
 $('caseTabs').onclick=e=>{const b=e.target.closest('[data-case]');if(b)choose(Number(b.dataset.case));};
 $('decisions').onclick=e=>{const b=e.target.closest('[data-approve]');if(b)run(()=>{const r=Engine.execAlert(b.dataset.approve);notify(r.summary);});};
