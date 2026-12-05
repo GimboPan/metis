@@ -236,7 +236,7 @@ def build_html_only():
     return m.as_bytes(policy=SMTP)
 
 
-def build_msg():
+def build_msg(message_id=None):
     sent = datetime(2026, 8, 18, 14, 19, 9, tzinfo=timezone.utc)
     ft = int((sent - datetime(1601, 1, 1, tzinfo=timezone.utc)).total_seconds() * 10_000_000)
     tree = msg_tree(
@@ -246,7 +246,8 @@ def build_msg():
         attachments=[("image001.png", "image/png", FAKE_PNG, "image001.png@01DD"),
                      ("PL20451.pdf", "application/pdf", FAKE_PDF * 120, None),   # > 4096 B: regular sectors
                      ("note.txt", "text/plain", b"Pallets are stackable.", None)],
-        recipients=[("Planning Team", "planning@buyer.example")])
+        recipients=[("Planning Team", "planning@buyer.example")],
+        message_id=message_id)
     return write_cfb(tree)
 
 

@@ -30,6 +30,7 @@ format testing — expiry dates as promised dates, item codes as POs).
 Inline signature images are dropped entirely: they are noise, not documents.
 """
 import email
+import hashlib
 import html
 import io
 import logging
@@ -142,12 +143,17 @@ def read_eml(data: bytes) -> dict:
         ctype = att.get_content_type()
         name = att.get_filename() or ("attached-message.eml" if ctype == "message/rfc822" else "unnamed")
         text = _attachment_text(ctype, name, att)
-        attachments.append({"filename": name, "content_type": ctype, "text": text})
+        raw = att.get_payload(decode=True) if ctype != "message/rfc822" else None
+        if raw is None:
+            raw = att.as_bytes()
+        attachments.append({"filename": name, "content_type": ctype, "text": text,
+                            "sha256": hashlib.sha256(raw).hexdigest()})
 
     return {"subject": str(m["Subject"] or "").strip(),
             "sender": str(m["From"] or "").strip(),
             "to": ", ".join(str(m[h]).strip() for h in ("To", "Cc") if m[h]),
             "date": date,
+            "message_id": str(m["Message-ID"] or "").strip() or None,
             "body": _nl(body),
             "attachments": attachments}
 
@@ -315,11 +321,18 @@ def read_msg(data: bytes) -> dict:
         raw = ap.get("3701") if isinstance(ap.get("3701"), bytes) else b""
         text = _attachment_text(ctype, fname, raw)
         attachments.append({"filename": fname, "content_type": ctype or "application/octet-stream",
-                            "text": text})
+                            "text": text, "sha256": hashlib.sha256(raw).hexdigest()})
+
+    # PR_INTERNET_MESSAGE_ID, else the Message-ID line of the transport headers
+    message_id = p.get("1035") if isinstance(p.get("1035"), str) else None
+    if not message_id and isinstance(headers, str):
+        m = re.search(r"(?im)^Message-ID:\s*(\S+)", headers)
+        message_id = m.group(1) if m else None
 
     subject = p.get("0037", "") if isinstance(p.get("0037"), str) else ""
     return {"subject": subject.strip(), "sender": sender.strip(),
             "to": ", ".join(r for r in recips if r).strip(), "date": date,
+            "message_id": (message_id or "").strip() or None,
             "body": _nl(body), "attachments": attachments}
 
 

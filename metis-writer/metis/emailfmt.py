@@ -21,7 +21,7 @@ from . import mailreader
 
 
 def parse_text(raw: str) -> dict:
-    subject, sender, to = "", "", ""
+    subject, sender, to, message_id = "", "", "", None
     attachments = []
     body_lines = []
     cur = None            # None=headers, 'body', or attachment index
@@ -33,6 +33,8 @@ def parse_text(raw: str) -> dict:
             sender = line.split(":", 1)[1].strip(); continue
         if cur is None and line.lower().startswith("to:"):
             to = line.split(":", 1)[1].strip(); continue
+        if cur is None and line.lower().startswith("message-id:"):
+            message_id = line.split(":", 1)[1].strip() or None; continue
         if line.strip() == "---BODY---":
             cur = "body"; continue
         m = re.match(r"---ATTACHMENT:\s*(.*?)\s*---$", line.strip())
@@ -48,6 +50,7 @@ def parse_text(raw: str) -> dict:
         "subject": subject,
         "sender": sender,
         "to": to,
+        "message_id": message_id,
         "body": "\n".join(body_lines).strip(),
         "attachments": attachments,
     }

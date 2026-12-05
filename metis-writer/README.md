@@ -41,7 +41,7 @@ Design laws (in `metis/store.py`):
 
 ```bash
 cd metis-writer
-python3 tests/test_writer.py          # 70 safety + calibration + mail-file + typed-document + multi-PO + party tests
+python3 tests/test_writer.py          # safety + calibration + mail-file + typed-document + multi-PO + party + idempotency tests
 
 python3 -m metis.cli init                                   # seed 6 lines (3 suppliers)
 python3 -m metis.cli exceptions                             # silence = exception
@@ -53,6 +53,7 @@ python3 -m metis.cli approve 1 --by Gimbo                   # the one committed 
 python3 -m metis.cli exceptions                             # that clock stopped
 python3 -m metis.cli undo 1                                 # exact reversal
 python3 -m metis.cli log CAS-041873-1                       # audit trail
+python3 -m metis.cli inbox                                  # every message read, and what became of it
 ```
 
 The bundled sample email carries the four traps that broke the simulator:
@@ -77,7 +78,8 @@ the provenance (`show <id>`) before approving.
 | `metis/extract.py` | The reader — email → fields, per-field confidence; survives the four traps |
 | `metis/profiles.py` | Supplier calibration **as data** (ref format, date convention, confirm SLA, Incoterm) |
 | `metis/timer.py` | The silence detector (`confirm T+SLA` = exception) |
-| `metis/intake.py` | Pipeline: extract → **draft** proposal (never commits) |
+| `metis/intake.py` | Pipeline: extract → **draft** proposal (never commits); idempotent per message |
+| `metis/msgkey.py` | Which message is this? Message-ID, else a content digest — never the file name |
 | `metis/emailfmt.py` | Offline email loader — **swap for Outlook here** |
 | `metis/cli.py` | Runnable CLI |
 | `metis/documents.py` | Attachment typing + PL/INV/COC field parsing (observed only) |
@@ -195,3 +197,41 @@ make the first a "supplier" mail and the second an "unknown supplier").
 - `delivery_lines` gains derived `etd` / `eta` (older databases migrated in
   place); `booked` may carry `pickup_date` / `booking_ref` in its payload.
 
+
+## Reading the same mail twice (added 2026-12-06)
+
+Intake is idempotent **per message, not per file**. Every reading is recorded
+in `intake_log`, in the same SQLite transaction as that message's drafts.
+
+- **The key** (`metis/msgkey.py`): the Message-ID (`.eml` header; Outlook
+  `.msg` PR_INTERNET_MESSAGE_ID or its transport headers) when it looks like
+  a real one, so a `.eml` and a `.msg` export of one mail match. Without a
+  reliable Message-ID: a SHA-256 over sender address, sent date, subject, body
+  (whitespace-normalised) and each attachment's name and byte digest. The file
+  name and path are never part of it, so renaming, moving or a restart change
+  nothing.
+- **No Message-ID, limits stated:** a byte-identical resend with no date can't
+  be told apart from the original, so it counts as the same message (nothing
+  is written twice). A `.eml` and a `.msg` export of the same mail *without* a
+  Message-ID may not match, because the exporters render the body differently.
+  Then each export drafts, and the second draft carries
+  `pending_drafts_on_line` so the reviewer sees both side by side.
+- **Already drafted or ignored:** reading it again returns the first result
+  (same event ids with their *current* states) and writes nothing. An
+  approved, rejected or undone draft stays that way; a re-read never reopens it.
+- **Went to a human** (unknown PO, missing profile, ambiguity): the next import
+  tries again, so once the missing order line or profile is added it can
+  draft. Attempts are counted.
+- **A new mail** with the same subject and PO is a new message and is
+  processed normally. If a draft from an earlier mail is still waiting on the
+  same line, the new draft says so in its provenance.
+- **A Message-ID reused** by a mail with a different sender or subject goes to
+  a human as a conflict. It is never silently merged, and never silently
+  treated as new.
+- **Concurrency and crashes:** each import holds the database write lock
+  (`BEGIN IMMEDIATE`) from the "seen it?" check to the last draft, so
+  parallel imports serialise. A crash rolls back the drafts and the ledger
+  row together, so there is never a half-drafted mail, and the retry is clean.
+  `approve`, `reject` and `undo` are now single transactions too.
+- `python3 -m metis.cli inbox [--outcome human]` lists every message read:
+  outcome, attempts, file, and for the ones a human must handle, the reason.

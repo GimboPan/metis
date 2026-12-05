@@ -10,6 +10,7 @@
   python -m metis.cli lines
   python -m metis.cli undo 1 --now 2026-06-30
   python -m metis.cli log CAS-041873-1
+  python -m metis.cli inbox                    # every message read, and what became of it
 
 `--now` is explicit so every run is reproducible. In real use, pass today.
 """
@@ -92,12 +93,19 @@ def cmd_intake(a):
             print(f"  min confidence: {ex.min_confidence}")
         for r in ex.reasons:
             print(f"    flag: {r}")
+    if res.get("duplicate"):
+        print(f"\n  >> ALREADY READ — {res['reason']}")
+        for e in res.get("events", []):
+            print(f"     #{e['event_id']} {e['kind']} on {e['line_id']}: {e['state']}")
+        print("     (same message: renamed, moved or re-exported files are recognised.)\n")
+        return
     if res.get("ignored"):
         print(f"\n  >> NOTHING TO WRITE — {res['reason']}\n")
         return
     if res["unmatched"]:
         print(f"\n  >> NOT WRITTEN — {res['reason']}")
-        print("     (nothing auto-commits; a human decides.)\n")
+        print("     (nothing auto-commits; a human decides. It is listed in `inbox`;\n"
+              "      importing it again after fixing the data retries it.)\n")
         return
     for eid in res["proposals"]:
         ev = st.event(eid)
@@ -186,6 +194,22 @@ def cmd_log(a):
               f"src={prov.get('source','-')} @{ev['created_at']} {tail}")
 
 
+def cmd_inbox(a):
+    st = _store()
+    recs = st.intake_records(a.outcome)
+    if not recs:
+        print("no messages read yet." if not a.outcome else f"no messages with outcome '{a.outcome}'.")
+        return
+    print(f"{'outcome':8} {'tries':>5}  {'sent':10}  {'file':28} subject / reason")
+    for r in recs:
+        print(f"{r['outcome']:8} {r['attempts']:>5}  {(r['sent_at'] or '-')[:10]:10}  "
+              f"{(r['last_source'] or '-')[:28]:28} {r['subject'] or '-'}")
+        if r["outcome"] == "drafted":
+            print(f"{'':27}drafts: " + ", ".join(f"#{i}" for i in r["event_ids"]))
+        elif r["reason"]:
+            print(f"{'':27}{r['reason']}")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="metis")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -207,6 +231,8 @@ def main(argv=None):
     sub.add_parser("lines").set_defaults(fn=cmd_lines)
     sp = sub.add_parser("exceptions"); add_now(sp); sp.set_defaults(fn=cmd_exceptions)
     sp = sub.add_parser("log"); sp.add_argument("line_id"); sp.set_defaults(fn=cmd_log)
+    sp = sub.add_parser("inbox"); sp.add_argument("--outcome", choices=("drafted", "human", "ignored"))
+    sp.set_defaults(fn=cmd_inbox)
 
     a = p.parse_args(argv)
     try:

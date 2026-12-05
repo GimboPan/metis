@@ -119,7 +119,8 @@ def write_cfb(tree):
     return hdr + body
 
 
-def msg_tree(subject, sender_name, sender_email, body, submit_filetime, attachments, recipients=()):
+def msg_tree(subject, sender_name, sender_email, body, submit_filetime, attachments, recipients=(),
+             message_id=None):
     """Build the stream tree of a simple .msg. attachments: (filename, mime, data, content_id|None);
     recipients: (display name, smtp address)."""
     u = lambda s: s.encode("utf-16-le")  # noqa: E731
@@ -131,6 +132,8 @@ def msg_tree(subject, sender_name, sender_email, body, submit_filetime, attachme
         "__substg1.0_1000001F": u(body),
         "__properties_version1.0": props,
     }
+    if message_id:                                   # PR_INTERNET_MESSAGE_ID
+        tree["__substg1.0_1035001F"] = u(message_id)
     for i, (fname, mime, data, cid) in enumerate(attachments):
         st = {"__substg1.0_3707001F": u(fname), "__substg1.0_370E001F": u(mime),
               "__substg1.0_37010102": data, "__properties_version1.0": b"\x00" * 8}

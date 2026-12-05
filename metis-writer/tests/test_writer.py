@@ -2,6 +2,7 @@
 
 Run:  python -m unittest -v   (from the metis-writer/ dir)
 """
+import json
 import os
 import sys
 import tempfile
@@ -904,6 +905,196 @@ class PartiesForwarderAndOwn(unittest.TestCase):
         self.st.approve(eid, "Gimbo", NOW)
         ln = self.st.undo(eid, NOW)
         self.assertEqual((ln["status"], ln["eta"]), ("ready_for_collection", None))
+
+
+class IdempotentIntake(unittest.TestCase):
+    """Fix 1 (Codex acceptance, 2026-12): importing the same mail twice used to
+    double every draft (3 -> 6 for the multi-PO sample). Intake is now keyed
+    on the MESSAGE (Message-ID, else a content digest), never the file."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "t.db")
+        self.st = seed.build(self.path)
+
+    def tearDown(self):
+        self.st.close()
+
+    def _count(self, state=None):
+        return len(self.st.events(state=state))
+
+    def _copy(self, name, to):
+        import shutil
+        dst = os.path.join(self.tmp, to)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy(os.path.join(SAMPLES, name), dst)
+        return dst
+
+    def _read(self, path):
+        e = parse_file(path)
+        return intake.run_intake(self.st, e, e["date"], source_name=os.path.basename(path))
+
+    # 71. the reported bug: same multi-PO mail, renamed and moved -> still 3 drafts
+    @unittest.skipUnless(__import__("metis.mailreader", fromlist=["x"]).pdf_reader_available(),
+                         "pdfplumber not installed")
+    def test_multi_po_reimport_renamed_and_moved(self):
+        first = self._read(self._copy("mail_ready_multi_kestrel.eml", "in/a.eml"))
+        self.assertEqual(len(first["proposals"]), 3)
+        again = self._read(self._copy("mail_ready_multi_kestrel.eml", "elsewhere/other-name.eml"))
+        self.assertTrue(again["duplicate"])
+        self.assertEqual(again["proposals"], first["proposals"])          # the first result
+        self.assertEqual([e["state"] for e in again["events"]], ["draft"] * 3)
+        self.assertEqual(self._count("draft"), 3)
+        self.assertEqual(self.st.intake_record(again["intake"]["msg_key"])["attempts"], 2)
+
+    # 72. a restart (new process = new connection) still recognises it; .msg too
+    def test_reimport_after_restart_msg(self):
+        src = os.path.join(SAMPLES, "mail_ready_kestrel.msg")
+        first = self._read(src)
+        self.assertEqual(len(first["proposals"]), 1)
+        self.assertEqual(first["intake"]["key_kind"], "content")         # sample has no Message-ID
+        self.st.close()
+        from metis.store import Store
+        self.st = Store(self.path)
+        again = self._read(self._copy("mail_ready_kestrel.msg", "x/y.msg"))
+        self.assertTrue(again["duplicate"])
+        self.assertEqual(again["proposals"], first["proposals"])
+        self.assertEqual(self._count(), 1)
+
+    # 73. the same mail exported as .eml and as .msg shares its Message-ID
+    def test_eml_and_msg_share_message_id(self):
+        sys.path.insert(0, HERE)
+        import build_samples as bs
+        from email.message import EmailMessage
+        from email.policy import SMTP
+        mid = "<20260818141909.4471@mail.kestrel.example>"
+        m = EmailMessage()
+        m["From"] = "Dispatch Desk <dispatch@kestrel.example>"
+        m["To"] = "planning@buyer.example"
+        m["Date"] = "Tue, 18 Aug 2026 14:19:09 +0000"
+        m["Subject"] = "Sets from plant - Delivery# 20451 / PO# 7408251 - Sea Freight"
+        m["Message-ID"] = mid
+        m.set_content(bs.READY_PLAIN)
+        eml = os.path.join(self.tmp, "a.eml")
+        with open(eml, "wb") as f:
+            f.write(m.as_bytes(policy=SMTP))
+        msg = os.path.join(self.tmp, "a.msg")
+        with open(msg, "wb") as f:
+            f.write(bs.build_msg(message_id=mid))
+        first = self._read(eml)
+        self.assertEqual(first["intake"]["key_kind"], "message-id")
+        again = self._read(msg)
+        self.assertTrue(again["duplicate"], again["reason"])
+        self.assertEqual(self._count(), 1)
+
+    # 74. a reused Message-ID on a different mail is a conflict for a human
+    def test_reused_message_id_is_a_conflict(self):
+        a = parse_text("Subject: Order 7408251\nFrom: dispatch@kestrel.example\n"
+                       "Message-ID: <same@kestrel.example>\n---BODY---\n"
+                       "Order 7408251 is ready for collection.\n")
+        b = parse_text("Subject: Order 7409762\nFrom: dispatch@kestrel.example\n"
+                       "Message-ID: <same@kestrel.example>\n---BODY---\n"
+                       "Order 7409762 is ready for collection.\n")
+        self.assertEqual(len(intake.run_intake(self.st, a, NOW)["proposals"]), 1)
+        res = intake.run_intake(self.st, b, NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("Message-ID already used", res["reason"])
+        self.assertEqual(self._count(), 1)
+
+    # 75. a NEW mail with the same subject and PO is processed, and the
+    #     reviewer is told a draft from the earlier mail is still waiting
+    def test_new_mail_same_subject_same_po_is_processed(self):
+        r1 = intake.run_intake(self.st, _kestrel("Order 7408251 is ready for collection."), NOW)
+        r2 = intake.run_intake(self.st, _kestrel(
+            "Order 7408251 is ready for collection. Pick up ref 20452."), NOW)
+        self.assertFalse(r2["duplicate"])
+        self.assertEqual(len(r2["proposals"]), 1)
+        prov = json.loads(self.st.event(r2["proposals"][0])["provenance"])
+        self.assertEqual(prov["pending_drafts_on_line"], r1["proposals"])
+        self.assertEqual(self._count("draft"), 2)
+
+    # 76. sent to a human for a missing order line -> retried once it exists
+    def test_human_routed_mail_retries_after_data_fixed(self):
+        mail = _kestrel("Order 7499001 is ready for collection.", subject="Order 7499001")
+        r1 = intake.run_intake(self.st, mail, NOW)
+        self.assertTrue(r1["unmatched"])
+        self.assertEqual(self.st.intake_record(r1["intake"]["msg_key"])["outcome"], "human")
+        self.st.add_line("KES-7499001", "KESTREL", "7499001", "7499001", "spray tip set", 10, "2026-06-20")
+        r2 = intake.run_intake(self.st, mail, NOW)
+        self.assertFalse(r2["unmatched"], r2["reason"])
+        self.assertTrue(r2["intake"]["retry_of_human"])
+        self.assertEqual(len(r2["proposals"]), 1)
+        r3 = intake.run_intake(self.st, mail, NOW)                    # now it is drafted: no more
+        self.assertTrue(r3["duplicate"])
+        rec = self.st.intake_record(r1["intake"]["msg_key"])
+        self.assertEqual((rec["outcome"], rec["attempts"]), ("drafted", 3))
+        self.assertEqual(self._count(), 1)
+
+    # 77. approved / rejected / undone drafts are never reopened by a re-read
+    def test_decided_drafts_not_reopened(self):
+        mail = _kestrel("Orders 7408251 and 7409762 are ready for collection.")
+        r1 = intake.run_intake(self.st, mail, NOW)
+        a, b = r1["proposals"]
+        self.st.approve(a, "Gimbo", NOW)
+        self.st.reject(b, "wrong", NOW)
+        before = {ln["line_id"]: (ln["status"], ln["ready_date"]) for ln in self.st.lines()}
+        r2 = intake.run_intake(self.st, mail, NOW)
+        self.assertTrue(r2["duplicate"])
+        self.assertEqual({e["state"] for e in r2["events"]}, {"committed", "rejected"})
+        self.st.undo(a, NOW)
+        r3 = intake.run_intake(self.st, mail, NOW)
+        self.assertEqual([e["state"] for e in r3["events"]], ["reversed", "rejected"])
+        self.assertEqual(self._count("draft"), 0)
+        self.assertEqual(self.st.line("KES-7408251")["status"], "open")   # undo held
+        self.assertEqual(before["KES-7409762"], (self.st.line("KES-7409762")["status"],
+                                                 self.st.line("KES-7409762")["ready_date"]))
+
+    # 78. a crash between two drafts of one mail leaves nothing; retry is clean
+    def test_interrupted_intake_rolls_back(self):
+        mail = _kestrel("Orders 7408251 and 7409762 are ready for collection.")
+        real, calls = self.st.propose, []
+
+        def boom(*a, **k):
+            calls.append(1)
+            if len(calls) == 2:
+                raise RuntimeError("power cut")
+            return real(*a, **k)
+        self.st.propose = boom
+        with self.assertRaises(RuntimeError):
+            intake.run_intake(self.st, mail, NOW)
+        self.st.propose = real
+        self.assertEqual(self._count(), 0)                 # not one of two
+        self.assertEqual(self.st.intake_records(), [])     # and no ledger row
+        r = intake.run_intake(self.st, mail, NOW)
+        self.assertEqual(len(r["proposals"]), 2)
+        self.assertEqual(self._count(), 2)
+
+    # 79. eight processes-worth of connections import the same mail at once
+    def test_concurrent_imports_write_once(self):
+        import threading
+        from metis.store import Store
+        mail = _kestrel("Orders 7408251 and 7409762 are ready for collection.")
+        n, barrier, out, errs = 8, threading.Barrier(8), [], []
+
+        def worker():
+            st = Store(self.path)
+            try:
+                barrier.wait()
+                out.append(intake.run_intake(st, dict(mail), NOW))
+            except Exception as e:      # noqa: BLE001 — surfaced below
+                errs.append(e)
+            finally:
+                st.close()
+        ts = [threading.Thread(target=worker) for _ in range(n)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(errs, [])
+        self.assertEqual(sum(1 for r in out if not r["duplicate"]), 1)
+        self.assertEqual(self._count("draft"), 2)
+        self.assertEqual(self._count("committed"), 0)              # nothing auto-commits
+        self.assertEqual({ln["status"] for ln in self.st.lines()}, {"open"})
 
 
 if __name__ == "__main__":

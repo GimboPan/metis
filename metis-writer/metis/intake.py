@@ -16,8 +16,23 @@ One mail may now propose SEVERAL drafts (several POs, or several lines of one
 PO). Resolution is all-or-nothing: every target line is resolved before any
 draft is written, so a mail is either fully drafted or fully handed to a human
 — never half-applied.
+
+Idempotent by MESSAGE, not by file (msgkey.py). Every reading is recorded in
+intake_log in the same transaction as its drafts:
+  - a message already drafted or ignored is never processed again: reading it
+    again (renamed, moved, after a restart, as .msg instead of .eml) returns
+    the first result — the same event ids, with their current states — and
+    writes nothing. A draft that was approved, rejected or undone stays that
+    way; a re-read can't reopen it.
+  - a message that went to a human (unknown PO, no profile, ambiguity) is
+    read again on the next import, so once the missing data is added it can
+    draft. Each attempt is counted.
+  - a NEW message — same subject, same PO, different Message-ID or content —
+    is a new message and is processed normally.
+  - two imports racing each other serialise on the database write lock; a
+    crash mid-way rolls back the drafts and the ledger row together.
 """
-from . import documents, profiles
+from . import documents, msgkey, profiles
 from . import extract as _extract
 
 CONFIDENCE_FLOOR = 0.6
@@ -47,6 +62,57 @@ def _human(reason):
 
 
 def run_intake(store, email, now, source_name="email"):
+    key, key_kind, digest = msgkey.key_for(email)
+    with store.transaction():
+        prev = store.intake_record(key)
+        if prev is not None:
+            if key_kind == "message-id" and msgkey.identity(email) != msgkey.identity(
+                    {"sender": prev["sender"], "subject": prev["subject"]}):
+                return {"extraction": None, "proposals": [], "unmatched": True, "ignored": False,
+                        "duplicate": False, "intake": {"msg_key": key, "key_kind": key_kind},
+                        "reason": (f"Message-ID already used by a different mail "
+                                   f"(first: '{prev['subject']}' from {prev['sender']}, "
+                                   f"read as {prev['first_source']}) — needs a human; "
+                                   f"nothing written")}
+            if prev["outcome"] in ("drafted", "ignored"):
+                store.touch_intake(key, source_name, now)
+                return _already_read(store, email, prev, key_kind)
+            # outcome 'human': fall through and try again with today's data
+        res = _run(store, email, now, source_name, key)
+        outcome = ("drafted" if res["proposals"] else
+                   "ignored" if res.get("ignored") else "human")
+        store.save_intake({"msg_key": key, "key_kind": key_kind, "content_sha": digest,
+                           "sender": email.get("sender"), "subject": email.get("subject"),
+                           "sent_at": email.get("date"), "source": source_name,
+                           "outcome": outcome, "reason": res.get("reason"),
+                           "event_ids": res["proposals"]}, now)
+    res["duplicate"] = False
+    res["intake"] = {"msg_key": key, "key_kind": key_kind,
+                     "attempt": (prev["attempts"] + 1) if prev else 1,
+                     "retry_of_human": prev is not None}
+    return res
+
+
+def _already_read(store, email, prev, key_kind):
+    events = []
+    for eid in prev["event_ids"]:
+        ev = store.event(eid)
+        events.append({"event_id": eid, "line_id": ev["line_id"], "kind": ev["kind"],
+                       "state": ev["state"]})
+    where = f"first read {prev['first_seen']} as {prev['first_source']}"
+    if prev["outcome"] == "drafted":
+        states = ", ".join(f"#{e['event_id']} {e['state']}" for e in events)
+        reason = f"already read ({where}) — its drafts: {states}; nothing written again"
+    else:
+        reason = f"already read ({where}) — {prev['reason']}"
+    return {"extraction": _extract.extract(email), "proposals": list(prev["event_ids"]),
+            "events": events, "unmatched": False, "ignored": prev["outcome"] == "ignored",
+            "duplicate": True, "reason": reason,
+            "intake": {"msg_key": prev["msg_key"], "key_kind": key_kind,
+                       "attempt": prev["attempts"] + 1, "first": where}}
+
+
+def _run(store, email, now, source_name, msg_key):
     ex = _extract.extract(email)
     base = {"extraction": ex, "proposals": [], "unmatched": False, "reason": None,
             "ignored": False}
@@ -102,6 +168,7 @@ def run_intake(store, email, now, source_name="email"):
 
     provenance = {
         "source": source_name,
+        "message_key": msg_key,
         "extractor": "regex-v0",
         "party": ex.party if ex.party == "supplier" else f"forwarder:{ex.forwarder_id}",
         "message_type": ex.message_type,
@@ -119,6 +186,11 @@ def run_intake(store, email, now, source_name="email"):
     if len(targets) > 1:
         provenance["batch"] = {"refs": ex.refs, "lines": [ln["line_id"] for ln, _ in targets]}
     for line, extra in targets:
+        open_drafts = store.pending_drafts(line["line_id"])
+        if open_drafts:
+            # another message already has a draft waiting on this line: the
+            # reviewer should see both side by side, not approve blind
+            extra = {**extra, "pending_drafts_on_line": open_drafts}
         event_id = store.propose(line["line_id"], kind, payload, {**provenance, **extra}, now)
         base["proposals"].append(event_id)
     return base

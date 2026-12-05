@@ -14,6 +14,7 @@ Design laws (these are the whole point):
 """
 import json
 import sqlite3
+from contextlib import contextmanager
 from datetime import date
 
 SCHEMA = """
@@ -46,6 +47,26 @@ CREATE TABLE IF NOT EXISTS line_events (
     approver     TEXT,
     created_at   TEXT NOT NULL,            -- sim 'now' at propose time
     decided_at   TEXT                      -- 'now' at approve/reject/undo time
+);
+
+-- one row per MESSAGE read (not per file): the idempotency ledger. Written in
+-- the same transaction as the message's drafts, so it is never ahead of or
+-- behind them. See msgkey.py for how the key is built.
+CREATE TABLE IF NOT EXISTS intake_log (
+    msg_key      TEXT PRIMARY KEY,          -- mid:<Message-ID> | sha:<content digest>
+    key_kind     TEXT NOT NULL,             -- message-id | content
+    content_sha  TEXT NOT NULL,
+    sender       TEXT,
+    subject      TEXT,
+    sent_at      TEXT,
+    first_source TEXT,                      -- file name it was first read from (display only)
+    last_source  TEXT,
+    outcome      TEXT NOT NULL,             -- drafted | human | ignored
+    reason       TEXT,                      -- why a human / why ignored
+    event_ids    TEXT NOT NULL DEFAULT '[]',
+    attempts     INTEGER NOT NULL DEFAULT 1,
+    first_seen   TEXT NOT NULL,
+    last_seen    TEXT NOT NULL
 );
 """
 
@@ -82,10 +103,34 @@ def _transit_dates(line, payload):
 
 class Store:
     def __init__(self, path: str):
-        self.db = sqlite3.connect(path)
+        # autocommit mode: every multi-statement write is wrapped explicitly in
+        # transaction() (BEGIN IMMEDIATE), so two processes can't interleave
+        # and a crash mid-write leaves nothing half-done
+        self.db = sqlite3.connect(path, timeout=30, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")  # enforce the schema's REFERENCES
+        self._in_tx = False
         self._migrate()
+
+    @contextmanager
+    def transaction(self):
+        """One atomic unit. Takes the database write lock up front, so the
+        check-then-write inside (e.g. "has this message been read?") cannot
+        race another process. Nested calls join the outer transaction."""
+        if self._in_tx:
+            yield
+            return
+        self.db.execute("BEGIN IMMEDIATE")
+        self._in_tx = True
+        try:
+            yield
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        else:
+            self.db.execute("COMMIT")
+        finally:
+            self._in_tx = False
 
     def _migrate(self):
         """Bring an older database up to date in place (item_code, etd, eta)."""
@@ -95,14 +140,13 @@ class Store:
         for col in ("item_code", "etd", "eta"):        # gap #3, gap #4
             if col not in cols:
                 self.db.execute(f"ALTER TABLE delivery_lines ADD COLUMN {col} TEXT")
-        self.db.commit()
+        self.db.executescript(SCHEMA)                  # adds intake_log to older DBs
 
     def close(self):
         self.db.close()
 
     def init_schema(self):
         self.db.executescript(SCHEMA)
-        self.db.commit()
 
     # --- seed / read ---------------------------------------------------------
     def add_line(self, line_id, supplier_id, po_ref, line_ref, description,
@@ -114,7 +158,6 @@ class Store:
             (line_id, supplier_id, po_ref, line_ref, description, item_code, qty_ordered,
              order_date, order_date),
         )
-        self.db.commit()
 
     def lines(self):
         return [dict(r) for r in self.db.execute(
@@ -187,51 +230,50 @@ class Store:
             "VALUES(?,?,?, 'draft', ?, ?)",
             (line_id, kind, json.dumps(payload), json.dumps(provenance), now),
         )
-        self.db.commit()
         return cur.lastrowid
 
     def approve(self, event_id, approver, now):
-        ev = self.event(event_id)
-        if not ev:
-            raise ValueError(f"no event {event_id}")
-        if ev["state"] != "draft":
-            raise ValueError(f"event {event_id} is '{ev['state']}', not draft")
-        self.db.execute(
-            "UPDATE line_events SET state='committed', approver=?, decided_at=? "
-            "WHERE event_id=?", (approver, now, event_id))
-        self.db.commit()
-        self._recompute(ev["line_id"], now)
+        with self.transaction():
+            ev = self.event(event_id)
+            if not ev:
+                raise ValueError(f"no event {event_id}")
+            if ev["state"] != "draft":
+                raise ValueError(f"event {event_id} is '{ev['state']}', not draft")
+            self.db.execute(
+                "UPDATE line_events SET state='committed', approver=?, decided_at=? "
+                "WHERE event_id=?", (approver, now, event_id))
+            self._recompute(ev["line_id"], now)
         return self.line(ev["line_id"])
 
     def reject(self, event_id, reason, now):
-        ev = self.event(event_id)
-        if not ev:
-            raise ValueError(f"no event {event_id}")
-        if ev["state"] != "draft":
-            raise ValueError(f"event {event_id} is '{ev['state']}', not draft")
-        self.db.execute(
-            "UPDATE line_events SET state='rejected', reject_reason=?, decided_at=? "
-            "WHERE event_id=?", (reason, now, event_id))
-        self.db.commit()
+        with self.transaction():
+            ev = self.event(event_id)
+            if not ev:
+                raise ValueError(f"no event {event_id}")
+            if ev["state"] != "draft":
+                raise ValueError(f"event {event_id} is '{ev['state']}', not draft")
+            self.db.execute(
+                "UPDATE line_events SET state='rejected', reject_reason=?, decided_at=? "
+                "WHERE event_id=?", (reason, now, event_id))
 
     def undo(self, event_id, now, reason="undo"):
-        ev = self.event(event_id)
-        if not ev:
-            raise ValueError(f"no event {event_id}")
-        if ev["state"] != "committed":
-            raise ValueError(f"can only undo a committed event; {event_id} is '{ev['state']}'")
-        if ev["kind"] == "reversal":
-            raise ValueError("a reversal is an audit tombstone and cannot itself be undone")
-        # append an audit tombstone, mark the target reversed, replay
-        self.db.execute(
-            "INSERT INTO line_events(line_id,kind,payload,state,provenance,reverses,created_at,decided_at) "
-            "VALUES(?, 'reversal', '{}', 'committed', ?, ?, ?, ?)",
-            (ev["line_id"], json.dumps({"reason": reason}), event_id, now, now))
-        self.db.execute(
-            "UPDATE line_events SET state='reversed', decided_at=? WHERE event_id=?",
-            (now, event_id))
-        self.db.commit()
-        self._recompute(ev["line_id"], now)
+        with self.transaction():
+            ev = self.event(event_id)
+            if not ev:
+                raise ValueError(f"no event {event_id}")
+            if ev["state"] != "committed":
+                raise ValueError(f"can only undo a committed event; {event_id} is '{ev['state']}'")
+            if ev["kind"] == "reversal":
+                raise ValueError("a reversal is an audit tombstone and cannot itself be undone")
+            # append an audit tombstone, mark the target reversed, replay
+            self.db.execute(
+                "INSERT INTO line_events(line_id,kind,payload,state,provenance,reverses,created_at,decided_at) "
+                "VALUES(?, 'reversal', '{}', 'committed', ?, ?, ?, ?)",
+                (ev["line_id"], json.dumps({"reason": reason}), event_id, now, now))
+            self.db.execute(
+                "UPDATE line_events SET state='reversed', decided_at=? WHERE event_id=?",
+                (now, event_id))
+            self._recompute(ev["line_id"], now)
         return self.line(ev["line_id"])
 
     # --- derivation (the ONLY mutator of delivery_lines) ---------------------
@@ -254,4 +296,52 @@ class Store:
             "updated_at=? WHERE line_id=?",
             (state["status"], state["promised_date"], state["ready_date"], state["etd"],
              state["eta"], now, line_id))
-        self.db.commit()
+
+    # --- the intake ledger (idempotency) -------------------------------------
+    def intake_record(self, msg_key):
+        r = self.db.execute("SELECT * FROM intake_log WHERE msg_key=?", (msg_key,)).fetchone()
+        if not r:
+            return None
+        d = dict(r)
+        d["event_ids"] = json.loads(d["event_ids"])
+        return d
+
+    def intake_records(self, outcome=None):
+        q, args = "SELECT * FROM intake_log", []
+        if outcome:
+            q += " WHERE outcome=?"; args.append(outcome)
+        q += " ORDER BY first_seen, rowid"
+        out = []
+        for r in self.db.execute(q, args):
+            d = dict(r)
+            d["event_ids"] = json.loads(d["event_ids"])
+            out.append(d)
+        return out
+
+    def save_intake(self, rec, now):
+        """Insert a message's first reading, or update a retried one."""
+        prev = self.intake_record(rec["msg_key"])
+        if prev is None:
+            self.db.execute(
+                "INSERT INTO intake_log(msg_key,key_kind,content_sha,sender,subject,sent_at,"
+                "first_source,last_source,outcome,reason,event_ids,attempts,first_seen,last_seen) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
+                (rec["msg_key"], rec["key_kind"], rec["content_sha"], rec.get("sender"),
+                 rec.get("subject"), rec.get("sent_at"), rec.get("source"), rec.get("source"),
+                 rec["outcome"], rec.get("reason"), json.dumps(rec.get("event_ids") or []), now, now))
+        else:
+            self.db.execute(
+                "UPDATE intake_log SET outcome=?, reason=?, event_ids=?, attempts=attempts+1, "
+                "last_source=?, last_seen=? WHERE msg_key=?",
+                (rec["outcome"], rec.get("reason"), json.dumps(rec.get("event_ids") or []),
+                 rec.get("source"), now, rec["msg_key"]))
+
+    def touch_intake(self, msg_key, source, now):
+        """A duplicate reading: count it, change nothing else."""
+        self.db.execute("UPDATE intake_log SET attempts=attempts+1, last_source=?, last_seen=? "
+                        "WHERE msg_key=?", (source, now, msg_key))
+
+    def pending_drafts(self, line_id):
+        return [r["event_id"] for r in self.db.execute(
+            "SELECT event_id FROM line_events WHERE line_id=? AND state='draft' ORDER BY event_id",
+            (line_id,))]
