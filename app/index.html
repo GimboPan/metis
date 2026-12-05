@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<script type="importmap">{"imports":{"./autopilot-view.js":"./autopilot-view.js?v=20261101-background-1","./operations-view.js":"./operations-view.js?v=20261101-background-1","./tracking-view.js":"./tracking-view.js?v=20261101-background-1","./engine.js":"./engine.js?v=20261101-background-1","./aotea-view.js":"./aotea-view.js?v=20261101-background-1","./app.js":"./app.js?v=20261101-background-1","./lib/fulfillment-demo.js":"./lib/fulfillment-demo.js?v=20261101-background-1","./lib/ai.js":"./lib/ai.js?v=20261101-background-1","./lib/supplier-message.js":"./lib/supplier-message.js?v=20261101-background-1","./lib/fulfillment.js":"./lib/fulfillment.js?v=20261101-background-1","./lib/rules.js":"./lib/rules.js?v=20261101-background-1","./lib/db.js":"./lib/db.js?v=20261101-background-1","./lib/sim.js":"./lib/sim.js?v=20261101-background-1","./lib/pilot.js":"./lib/pilot.js?v=20261101-background-1","./lib/batch-demo.js":"./lib/batch-demo.js?v=20261101-background-1","./lib/simulation-ai.js":"./lib/simulation-ai.js?v=20261101-background-1","./lib/erp.js":"./lib/erp.js?v=20261101-background-1","./lib/resolve.js":"./lib/resolve.js?v=20261101-background-1","./lib/tracking.js":"./lib/tracking.js?v=20261101-background-1","./lib/delivery-plan.js":"./lib/delivery-plan.js?v=20261101-background-1","./lib/chase.js":"./lib/chase.js?v=20261101-background-1","./lib/demo-cases.js":"./lib/demo-cases.js?v=20261101-background-1","./lib/state.js":"./lib/state.js?v=20261101-background-1","./lib/aotea-data.js":"./lib/aotea-data.js?v=20261101-background-1","./lib/replenish.js":"./lib/replenish.js?v=20261101-background-1","./lib/aotea.js":"./lib/aotea.js?v=20261101-background-1","./lib/seed.js":"./lib/seed.js?v=20261101-background-1","./lib/exceptions.js":"./lib/exceptions.js?v=20261101-background-1","./lib/receipt.js":"./lib/receipt.js?v=20261101-background-1","./lib/exception-demo.js":"./lib/exception-demo.js?v=20261101-background-1","./lib/fulfillment-cases.js":"./lib/fulfillment-cases.js?v=20261101-background-1"}}</script>
+
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Metis · Supply Copilot</title>
+<link rel="stylesheet" href="style.css" /><link rel="stylesheet" href="autopilot.css?v=20261101-background-1" /><link rel="stylesheet" href="tracking.css?v=20261101-background-1" />
+</head>
+<body>
+
+<nav class="topnav">
+  <div class="nav-inner">
+    <div class="brand">
+      <div class="brand-mark">M</div>
+      <div class="brand-name">Metis</div>
+    </div>
+    <div class="nav-links" id="navLinks">
+      <a class="nav-link active" data-view="dash" href="#">总览</a>
+      <a class="nav-link" data-view="queue" href="#">行动中心 <span class="nav-badge" id="badgeQueue"></span></a>
+      <a class="nav-link" data-view="tracking" href="#tracking">PO 跟踪看板</a>
+      <a class="nav-link" data-view="autopilot" href="#autopilot">后台接管 <span class="nav-badge" id="backgroundBadge"></span></a>
+      <a class="nav-link" data-view="aotea" id="demoNav" href="#aotea">Aotea 讲解</a>
+      <a class="nav-link" data-view="board" href="#board">开放订单</a>
+      <a class="nav-link" data-view="receipt" href="#">收货结算</a>
+      <a class="nav-link" data-view="suppliers" href="#">供应商</a>
+      <a class="nav-link" data-view="inbox" href="#">收件箱</a>
+      <a class="nav-link" data-view="audit" href="#">审计</a>
+      <a class="nav-link" data-view="honesty" href="#">现实对照</a>
+    </div>
+    <div class="nav-right">
+      <div class="sim-bar">
+        <span class="sim-date" id="simDate">—</span>
+        <button class="btn sm ghost" id="btnDay">＋1 天</button>
+        <button class="btn sm primary" id="btnWeek">＋1 周</button>
+      </div>
+      <div class="live-pill"><span class="live-dot"></span><span id="enginePill">demo</span></div>
+    </div>
+  </div>
+</nav>
+
+<div class="world-banner"><span id="worldLabel">主项目模拟</span><span>本地数据 · 无真实邮箱 / ERP 连接</span></div>
+<main class="page view hidden integrated" id="view-autopilot" aria-label="持续 PO 接管进度"></main>
+<main class="page view hidden integrated" id="view-tracking"><section id="trackingView" aria-labelledby="trackingTitle">
+<div class="tracking-heading"><div><h1 id="trackingTitle">每一条采购行，<span>跟到交付。</span></h1><p id="trackingSummary">正在载入采购行…</p></div><a id="mailDemoLink" href="#aotea" class="btn primary">Aotea 邮件讲解</a></div>
+<p class="tracking-intro">从 PO 发出、供应确认到实际收货，查看当前进度与下一步。点击订单号展开分批计划、日期依据和处理记录。<a href="#autopilot">查看后台持续接管进度</a></p>
+<div class="demo-mode" role="group" aria-label="选择演示分支"><button class="btn secondary" data-demo-mode="simulation">主项目模拟</button><button class="btn secondary" data-demo-mode="normal">Aotea 正常履约</button><button class="btn secondary" data-demo-mode="exceptions">Aotea 异常演练</button><button class="btn secondary" data-demo-mode="batches">Aotea 分批复验</button><span id="modeNote">两个分支分别保存</span></div>
+<section id="batchPanel" class="exception-panel" hidden aria-labelledby="batchHeading">
+<div class="exception-top"><div><h2 id="batchHeading">每一批，都跟到完成。</h2><p id="batchNarration"></p><p class="field-note">Aotea 新增合成场景：逐批延误、首批少收 / 超收、余量改期与全部收尾。每一步使用与主项目相同的处理入口。</p></div><div class="exception-controls"><button id="nextBatch" class="btn primary">开始分批复验</button><p id="batchHint" class="field-note"></p><label for="batchHistory">回看分批流程（只读）</label><select id="batchHistory"><option value="live">当前实时结果</option></select><button id="batchLive" class="btn secondary" hidden>返回当前分批状态</button></div></div>
+<div id="batchSummary" class="batch-summary"></div><div id="batchApprovals"></div><p id="batchMessage" role="status" aria-live="polite"></p>
+<details class="exception-tools"><summary>复验记录与重跑</summary><button id="exportBatches" class="btn secondary">导出分批复验记录</button><button id="resetBatches" class="btn secondary">重置分批复验</button><div id="batchResetConfirm" hidden><p>仅清除分批复验的合成记录，其他分支保留。</p><button id="confirmBatchReset" class="btn primary">确认重置分批复验</button><button id="cancelBatchReset" class="btn secondary">保留复验记录</button></div></details></section><div id="operationsMount"></div><section id="exceptionPanel" class="exception-panel" hidden aria-labelledby="exceptionHeading"><div class="exception-top"><div><h2 id="exceptionHeading">差异自动识别，决定交给人。</h2><p id="exceptionNarration"></p><p class="field-note">独立的 Aotea 模拟分支：3 条采购行，新增仓库点收、物流凭据与延期回复。其余 5 行仅保留作参考；本演练的延误检查针对 BW-TD100。</p></div><div class="exception-controls"><button id="nextException" class="btn primary">开始异常演练</button><p id="exceptionHint" class="field-note"></p><label for="exceptionHistory">回看异常处理（只读）</label><select id="exceptionHistory"><option value="live">当前实时结果</option></select><button id="exceptionLive" class="btn secondary" hidden>返回实时异常状态</button></div></div><div id="exceptionCases"></div><p id="exceptionMessage" role="status" aria-live="polite"></p><details class="exception-tools"><summary>演示记录与重跑</summary><button id="exportExceptions" class="btn secondary">导出异常演练记录</button><button id="resetExceptions" class="btn secondary">重置异常分支</button><div id="exceptionResetConfirm" hidden><p>仅清除异常分支的模拟记录；正常履约分支保留。</p><button id="confirmExceptionReset" class="btn primary">确认重置异常分支</button><button id="cancelExceptionReset" class="btn secondary">保留异常记录</button></div></details></section>
+<section id="normalFulfillment" class="fulfillment-demo" aria-labelledby="fulfillmentHeading"><div><div class="fulfillment-title"><h2 id="fulfillmentHeading">发货与收货演示</h2><span id="fulfillmentProgress"></span></div><h3 id="fulfillmentStageTitle">从已确认订单开始</h3><p id="fulfillmentNarration">新增合成物流与仓库单据，按时间顺序逐步处理。</p><p class="field-note">本组物流 / 收货数据为新增模拟。收货写入待质检库存，不自动放行或关闭客户跟进。</p><details id="fulfillmentEvidence"><summary>查看本步模拟单据</summary><ul id="fulfillmentDocuments"></ul></details></div><div class="fulfillment-controls"><button id="nextFulfillment" class="btn primary">开始模拟履约</button><p id="fulfillmentHint" class="field-note"></p><label for="fulfillmentHistory">回看已执行步骤（只读）</label><select id="fulfillmentHistory"><option value="live">当前实时结果</option></select><button id="returnLive" class="btn secondary" hidden>返回当前结果</button><p id="fulfillmentMessage" role="status" aria-live="polite"></p></div></section><p id="historyBanner" class="history-banner" hidden></p>
+<div class="tracking-toolbar"><div class="search-control"><label for="poSearch">查找采购行</label><input type="search" id="poSearch" placeholder="输入 PO、item 或供应商" autocomplete="off"></div><div class="supplier-control"><label for="supplierFilter">供应商</label><select id="supplierFilter"><option value="">全部供应商</option></select></div></div>
+<div id="trackingFilters" class="tracking-filters" role="group" aria-label="按采购行状态筛选"></div>
+<div class="tracking-table-head"><p id="trackingCount" role="status" aria-live="polite"></p><span>数量单位：件 / 套，以物料为准</span></div>
+<div id="trackingTable" class="table-scroll tracking-scroll" tabindex="0" aria-label="采购行跟踪表，宽屏可左右滚动"><table class="tracking-table"><thead><tr><th scope="col">PO / 行</th><th scope="col">Item / 供应商</th><th scope="col">Qty<br>订购量</th><th scope="col">Request date<br>请求到货日</th><th scope="col">Supply<br>confirmation</th><th scope="col">确认记录日</th><th scope="col">预计发货<br>ETD</th><th scope="col">承诺到货<br>ETA</th><th scope="col">Delivered<br>实际到仓 / 收货</th><th scope="col">下一步</th></tr></thead><tbody id="trackingRows"></tbody></table></div>
+<div id="trackingEmpty" class="tracking-empty" hidden><h2>没有符合筛选的采购行</h2><p>可以换一个关键词，或清除筛选查看全部 PO items。</p><button id="clearTracking" class="btn primary">清除全部筛选</button></div>
+<p id="trackingDataNote" class="table-note"></p><p class="table-note">日期说明：Request date 是采购方请求到货日；确认记录日是记录确认的时间；ETD 是预计发货日；ETA 是承诺到货日。分批 ETA 显示最后一批，详情保留每一批。当前看板没有真实 ERP 或物流连接。</p>
+</section></main>
+<main class="page view hidden integrated" id="view-aotea"><div id="demoView"><p id="aoteaOnly">请先在 PO 跟踪看板选择 Aotea 正常履约分支。</p><div id="aoteaContent">
+<section class="intro"><div><h1>三个供应变化。<br><span>逐一判断。</span></h1><p>数量不变，交货分批。价格上涨，需要批准。<br class="desktop-break">供应延误，影响客户需求。沿着同一条 Metis 流程，看清每一次决定。</p><div class="facts">3 家供应商 <span>／</span> 9 个 SKU <span>／</span> 3 家客户 <span>／</span> 邮件场景日 2026-06-17</div></div><aside class="presenter"><div class="presenter-title">本步讲解 <span id="stepCount">0 / 9</span></div><h2 id="stepTitle">先看信息，再作决定。</h2><p id="stepNarration">三封合成供应商回复。点击下一步，逐封从 Metis 邮件入口处理，再模拟审批与补充交期。</p><button id="nextStep" class="btn dark">下一步：处理 Saxondale 回复</button><div class="progress" aria-hidden="true"><i id="progressFill"></i></div><p class="small">演示中的审批只更新本地模拟订单。</p></aside></section>
+<section class="workspace" aria-label="供应商邮件与处理结果"><div class="mail-panel"><div class="section-head"><h2>供应商回复</h2><span id="documentCount">0 封已处理</span></div><div id="caseTabs" class="case-tabs" role="group" aria-label="选择邮件"></div><div class="mail-heading"><h3 id="caseTitle"></h3><span id="sourceTag" class="tag"></span></div><p id="sourceNote" class="source-note"></p><label for="mailText">邮件正文 <span>可编辑合成内容</span></label><textarea id="mailText" spellcheck="false"></textarea><div class="mail-controls"><button id="processMessage" class="btn primary">送入 Metis</button><button id="restoreMessage" class="btn secondary">恢复样例</button></div><p class="local-note">本演示使用规则提取。没有真实邮箱、ERP 或在线大模型连接。</p></div><div class="decision-panel"><div class="section-head"><h2>识别与判断</h2><span id="resultState" class="tag">等待处理</span></div><div id="extraction"></div><div id="decisions"></div></div></section>
+<section class="orders-section"><div class="section-head"><div><h2>订单现在是什么状态</h2><p>审批前后，价格、确认量和到货计划都能对照。</p></div><button id="exportRun" class="btn secondary">导出本轮记录</button></div><div class="table-scroll" tabindex="0" aria-label="采购订单状态表"><table><thead><tr><th>订单 / 物料</th><th>数量</th><th>采购单价</th><th>到货安排</th><th>当前状态</th></tr></thead><tbody id="orders"></tbody></table></div><p class="table-note">分批订单的汇总 ETA 表示最后一批到货；ETD 是预计发货，ETA 是预计到货。到货仍不等于收货或质量放行。</p></section>
+<section class="record-section"><div class="section-head"><div><h2>每一步都有记录</h2><p>供应商信息、人工决定和仍未完成的跟进分开记录。</p></div><button id="resetDemo" class="btn secondary">重置本轮演示</button></div><ol id="audit" class="audit-list"></ol><div id="resetConfirm" hidden><p>重置会清除这个演示的本地记录，恢复 Aotea 初始数据。</p><button id="confirmReset" class="btn primary">确认重置演示</button><button id="cancelReset" class="btn secondary">保留当前记录</button></div></section>
+</div></div></main>
+<div id="notice" role="status" aria-live="polite"></div>
+<!-- ===================== 总览 ===================== -->
+<main class="page view" id="view-dash">
+  <div class="page-head">
+    <div>
+      <div class="eyebrow">METIS · 当前分支运行概览</div>
+      <div class="display">TOUCHLESS<br /><span class="green" id="heroRate">—</span><span class="hero-caveat" id="heroCaveat"></span></div>
+      <p class="lede">统计当前分支的已处理行与自动更新记录。未解决的例外另列在行动中心；自动处理率不代表订单全部履约，也不代表人工跟进已经完成。</p>
+    </div>
+    <div class="card-lg hero-chart">
+      <div class="kpi-label">TOUCHLESS 趋势 · 近 14 天</div>
+      <div class="hero-stat" id="heroStat">—</div>
+      <svg id="trendSvg" viewBox="0 0 560 90" preserveAspectRatio="none"></svg>
+      <div class="chart-foot"><span id="trendFrom">—</span><span class="now" id="trendTo">—</span></div>
+    </div>
+  </div>
+
+  <div class="kpi-grid" id="kpiGrid"></div>
+
+  <div class="split">
+    <div class="card-lg">
+      <div class="panel-head">
+        <div class="panel-title sm">模拟日志</div>
+        <div class="panel-meta">每个模拟日:需求 → 补货 → 供应商回复 → AI 处理 → 跟催 → 收货</div>
+      </div>
+      <div class="day-log" id="dayLog"><div class="empty-note">点右上「＋1 天」或「＋1 周」推进世界,这里会显示每天发生了什么。</div></div>
+    </div>
+    <div class="side-col">
+      <div class="kpi accent-tile">
+        <div class="kpi-label dark">本周自动写回</div>
+        <div class="kpi-value dark" id="autoWeek">—</div>
+        <div class="kpi-foot dark">行确认 / 改期由 agent 直接执行,全程审计留痕</div>
+      </div>
+      <div class="card">
+        <div class="panel-head"><div class="panel-title sm">自动处理流水</div></div>
+        <div id="autoFeed"></div>
+      </div>
+    </div>
+  </div>
+</main>
+
+<!-- ===================== 行动中心 ===================== -->
+<main class="page view hidden" id="view-queue">
+  <div class="page-head solo">
+    <div>
+      <div class="eyebrow">ACTION CENTER</div>
+      <div class="display sm">例外队列<span class="green" id="queueCount"></span></div>
+      <p class="lede">只有 agent 不敢做主的事才在这里:改期打穿需求、数量不符、分批、未知物料号、三催无回应、交期漂移。<strong>批准后由本地规则更新；认领跟进仍保持开放。</strong></p>
+      <div style="margin-top:18px"><button class="btn ghost" id="btnApproveRepl">批准全部补货建议</button></div>
+    </div>
+  </div>
+  <div class="split">
+    <div id="alertQueue"></div>
+    <div class="side-col">
+      <div class="card">
+        <div class="panel-head"><div class="panel-title sm">最近已处理</div></div>
+        <div id="alertRecent"></div>
+      </div>
+    </div>
+  </div>
+</main>
+
+<!-- ===================== PO 行看板 ===================== -->
+<main class="page view hidden" id="view-board">
+  <div class="page-head solo">
+    <div>
+      <div class="eyebrow">PO LINE BOARD · 行级状态机</div>
+      <div class="display sm">在途的每一行</div>
+      <p class="lede">ordered → confirmed → received。每一行带承诺日期、改期痕迹与跟催计数 — buyer 的工作界面就是这张表。</p>
+    </div>
+  </div>
+  <div class="channel-tabs" id="boardFilters">
+    <button class="chan-tab active" data-f="all">全部</button>
+    <button class="chan-tab" data-f="ordered">待确认</button>
+    <button class="chan-tab" data-f="confirmed">已确认</button>
+    <button class="chan-tab" data-f="slipped">已改期</button>
+    <button class="chan-tab" data-f="chased">跟催中</button>
+  </div>
+  <div class="card-lg">
+    <div class="panel-head"><div class="panel-title sm" id="boardTitle">—</div><div class="panel-meta" id="boardMeta"></div></div>
+    <div style="overflow-x:auto"><table class="erp-table" id="boardTable"></table></div>
+  </div>
+</main>
+
+<!-- ===================== 供应商 ===================== -->
+<main class="page view hidden" id="view-suppliers">
+  <div class="page-head solo">
+    <div>
+      <div class="eyebrow">SUPPLIER PLAYBOOKS · 逐家建模</div>
+      <div class="display sm">当前分支供应商档案</div>
+      <p class="lede">响应速度、承诺准确率、OTIF、实测交期 vs 主数据 — 记分卡由每一次往来自动累积,<strong>交期漂移会触发主数据更新提议</strong>。</p>
+    </div>
+  </div>
+  <div class="supplier-grid" id="supplierGrid"></div>
+</main>
+
+<!-- ===================== 收件箱 ===================== -->
+<main class="page view hidden" id="view-inbox">
+  <div class="page-head solo">
+    <div>
+      <div class="eyebrow">AI INBOX · 全自动入口</div>
+      <div class="display sm">收件箱 &amp; 跟催件</div>
+      <p class="lede">模拟世界里供应商的每封回复都先到这里,由 agent 提取、解析、分流。你也可以手工粘贴一封试试。</p>
+    </div>
+  </div>
+  <div class="split">
+    <div>
+      <div class="card-lg" style="margin-bottom:24px">
+        <div class="panel-head"><div class="panel-title sm">手工投递</div><div class="panel-meta engine-note" id="engineNote"></div></div>
+        <div class="samples" id="sampleChips"></div>
+        <textarea id="intakeText" placeholder="把一封供应商确认/延误邮件粘贴到这里…"></textarea>
+        <div class="intake-actions">
+          <button class="btn primary" id="btnIntake">AI 提取并处理</button>
+          <span class="engine-note" id="intakeResult"></span>
+        </div>
+      </div>
+      <div class="card-lg">
+        <div class="panel-head"><div class="panel-title sm">收件箱</div><div class="panel-meta" id="inboxMeta"></div></div>
+        <div id="inboxList"></div>
+      </div>
+    </div>
+    <div class="side-col">
+      <div class="card">
+        <div class="panel-head"><div class="panel-title sm">跟催件(agent 外发)</div></div>
+        <div id="outboxList"></div>
+      </div>
+    </div>
+  </div>
+</main>
+
+<!-- ===================== 收货结算 ===================== -->
+<main class="page view hidden" id="view-receipt">
+  <div class="page-head solo">
+    <div>
+      <div class="eyebrow">RECEIPT &amp; SETTLEMENT · TODAY <span id="rcToday">—</span></div>
+      <div class="display sm">收货凭据与质检</div>
+      <p class="lede">以下数量来自当前分支的收货凭据。到仓、正式收货和质检放行分别记录；尚未接入真实发票与付款流程。</p>
+    </div>
+  </div>
+  <div id="actualReceipts"></div>
+  <details id="legacyReceipt"><summary>查看原模拟器的收货结算推演（含日期推定和合成发票）</summary><p>仅用于原负载模拟。此推演会用计划日期推定物流状态，不是实际到仓或付款依据；实际履约请看上方凭据和 PO 跟踪看板。</p>
+  <div class="kpi-grid" id="rcKpiGrid"></div>
+  <div class="split">
+    <div class="card-lg">
+      <div class="panel-head"><div class="panel-title sm">在途与收货管道</div><div class="panel-meta">未发 / 在途(GIT)/ 已到货待收货</div></div>
+      <canvas id="rcChartStage" height="150"></canvas>
+    </div>
+    <div class="card-lg">
+      <div class="panel-head"><div class="panel-title sm">已到货待收货 — 距收货天数</div><div class="panel-meta">0–3 OK · 4–7 WARN · 8–14 HIGH · &gt;14 升级</div></div>
+      <canvas id="rcChartAging" height="150"></canvas>
+    </div>
+  </div>
+  <div class="card-lg">
+    <div class="panel-head"><div class="panel-title sm">收货行动队列(GR-SLA)</div></div>
+    <div id="rcActions"></div>
+  </div>
+  <div class="card-lg">
+    <div class="panel-head"><div class="panel-title sm">发票付款状态</div><div class="panel-meta">一行未收齐,整张发票 HOLD</div></div>
+    <div id="rcInvoices"></div>
+  </div>
+</details>
+</main>
+
+<!-- ===================== 审计 ===================== -->
+<main class="page view hidden" id="view-audit">
+  <div class="page-head solo">
+    <div>
+      <div class="eyebrow">AUDIT TRAIL</div>
+      <div class="display sm">审计轨迹</div>
+      <p class="lede">AI 提取 → 自治规则 → 你审批 → AI 执行,每一步都留痕。</p>
+    </div>
+  </div>
+  <div class="card-lg" id="auditList"></div>
+</main>
+
+<!-- ===================== 现实对照 / 诚实层 ===================== -->
+<main class="page view hidden" id="view-honesty">
+  <div class="page-head solo">
+    <div>
+      <div class="eyebrow">WHEN SIMULATION MEETS REALITY · 诚实层</div>
+      <div class="display sm">当模拟撞上现实</div>
+      <p class="lede">这个 demo 跑在一个干净的合成世界里。下面是我们把它喂给<strong>第一封真实格式的供应商邮件</strong>时发生的事——以及我们正在逐条修复的清单。模拟与真实之间的落差不藏,它就是「还差多远」最诚实的标尺。</p>
+    </div>
+  </div>
+
+  <div class="card-lg">
+    <div class="panel-head"><div class="panel-title sm">The first messy email that broke the simulator</div></div>
+    <p class="lede" style="max-width:none">We built Metis as a supply-chain simulator: a clean world of synthetic purchase orders, tidy supplier confirmations, and an extraction engine that ran at roughly <strong>85% touchless</strong>. Then we fed it its first supplier email written the way supplier mail actually looks, from a supplier shown here under the codename <strong>Cascade Drive Systems</strong>, with every identifier changed. The simulator didn't just stumble. It returned nothing.</p>
+    <p class="lede" style="max-width:none">The email wasn't even the type we'd designed for. It was a <strong>sea-freight shipment notice</strong> — "this PO will be picked up for sea freight today" with the invoice and booking confirmation <strong>attached as PDFs</strong> — not the neat PO confirmation our schema expected. Three layers of reality broke through at once:</p>
+    <div class="kpi-grid">
+      <div class="kpi"><div class="kpi-label">数据藏在附件里</div><div class="kpi-value warn" style="font-size:20px">attachments, not body</div><div class="kpi-foot">可见正文只有两行,真正的载荷在 PDF 附件里。解析器只读正文,等于读了个空信封。</div></div>
+      <div class="kpi"><div class="kpi-label">日期是外国方言</div><div class="kpi-value warn" style="font-size:20px">21/4/26 (D/M/YY)</div><div class="kpi-foot">澳式日/月/年。日期逻辑只认 YYYY-MM-DD,于是这个日期静默丢失。</div></div>
+      <div class="kpi"><div class="kpi-label">PO 号对不上形状</div><div class="kpi-value warn" style="font-size:20px">PO041873-1</div><div class="kpi-foot">常见写法:无分隔符、6 位主体、-1 批次后缀。模拟器只认自己发明的 PO-2026-NNNN,引用提取成了空。</div></div>
+      <div class="kpi"><div class="kpi-label">没有「消息类型」概念</div><div class="kpi-value warn" style="font-size:20px">no message_type</div><div class="kpi-foot">所有邮件都从同一道「处理确认」门进。发货通知无法说「我不是确认,我是在途货」,只能落进无法匹配队列。</div></div>
+    </div>
+    <p class="lede" style="max-width:none">One messy email exposed four assumptions the simulated world had never been forced to question.</p>
+  </div>
+
+  <div class="card-lg">
+    <div class="panel-head"><div class="panel-title sm">The fix backlog — P1–P5(公开路线图,尚未实现)</div></div>
+    <div id="honestyBacklog"></div>
+    <p class="kpi-foot" style="margin-top:14px">护栏:每次回归都必须证明 touchless 不下降、旧格式照常工作,且全程本地离线——<strong>不连真实邮箱、任何数据不离开本机</strong>。</p>
+  </div>
+
+  <div class="split">
+    <div class="card-lg">
+      <div class="panel-head"><div class="panel-title sm">Positioning · EN</div></div>
+      <p class="lede" style="max-width:none">A simulator that runs ~85% touchless is a promise about a clean world; production is a messy one, and the first messy email proved it by breaking four assumptions at once. We're publishing that gap on purpose: the distance between a tidy simulation and the real inbox isn't a failure to hide — it's the most honest measure of how far there is to go, and the exact backlog we're closing one fix at a time.</p>
+    </div>
+    <div class="card-lg">
+      <div class="panel-head"><div class="panel-title sm">定位 · 中文</div></div>
+      <p class="lede" style="max-width:none">模拟器跑到约 85% 免人工,描述的是一个干净世界;真实世界是混乱的——第一封真实格式的邮件一次就打穿了四个假设。我们选择把这道落差公开:模拟与真实收件箱之间的距离不是要藏起来的失败,而是衡量「还差多远」最诚实的标尺,也正是我们正在逐条修复的清单。</p>
+    </div>
+  </div>
+</main>
+
+<footer class="foot">
+  <span>Supply Chain Action Center v2 — 行级状态机 · 供应商档案 · 自治分级 · 闭环跟催 · 交期漂移</span>
+  <button class="btn sm ghost" id="btnReset">重置世界</button>
+</footer>
+
+<div class="toast hidden" id="toast"></div>
+<script src="vendor/sql-wasm.js"></script>
+<script src="vendor/chart.min.js"></script>
+<script type="module" src="app.js?v=20261101-background-1"></script>
+</body>
+</html>

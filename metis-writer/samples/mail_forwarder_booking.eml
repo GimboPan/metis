@@ -1,0 +1,32 @@
+From: Ops <ops@pelican-freight.example>
+To: Planning Team <planning@buyer.example>
+Date: Wed, 19 Aug 2026 10:05:00 +0000
+Subject: Booking confirmation - Kestrel Coatings - Job AKL1234567
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="===============1422321801288835591=="
+
+--===============1422321801288835591==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+Hi Planning Team,
+
+Booking confirmed: collection from Kestrel Coatings is booked for 20/8/26.
+Vessel ETD 25/8/26, ETA Auckland 20/9/26.
+
+Your ref: PO 7408251
+Job no: AKL1234567
+
+Kind regards,
+Ops | Pelican Freight
+
+--===============1422321801288835591==
+Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="Weekly status report.xlsx"
+MIME-Version: 1.0
+
+UEsDBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAA=
+
+--===============1422321801288835591==--

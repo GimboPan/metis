@@ -1,0 +1,77 @@
+From: Dispatch Desk <dispatch@kestrel.example>
+To: Planning Team <planning@buyer.example>
+Date: Tue, 18 Aug 2026 14:19:09 +0000
+Subject: Sets from plant - Buyer Pty Ltd - Delivery# 20451 / PO# 7408251 - Sea
+ Freight - documents attached for collection booking
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="===============2457839870161807701=="
+
+--===============2457839870161807701==
+Content-Type: multipart/alternative;
+ boundary="===============9222031217408667933=="
+
+--===============9222031217408667933==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+
+Dear Planning Team
+
+Please find attached documents for order 7408251, packed for sea freight and
+ready for shipping from our plant.
+Kindly have your forwarder contact the plant directly to arrange pick up.
+
+Shipment details:
+Total of 7 pallets - 1178 Kg
+5 pallets: 80x120x204 cm
+
+Pick up Ref. No.:  20451
+
+Thank you & Best regards,
+Dispatch Desk | Kestrel Coatings
+12 Harbour Rd, PO Box 77, Port Kestrel 7712345
+
+From: Planning Team <planning@buyer.example>
+Sent: Wednesday, 22 July 2026 3:25 PM
+To: orders@kestrel.example
+Subject: NEW PO 7409762 - order July
+
+Please confirm the attached order, requested by 20/08/2026.
+
+--===============9222031217408667933==
+MIME-Version: 1.0
+Content-Type: multipart/related;
+ boundary="===============6756927495703987017=="
+
+--===============6756927495703987017==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+
+<html><body><p>Dear Planning Team</p><p>Please find attached documents for or=
+der 7408251, packed for sea freight and ready for shipping from our plant.<br=
+>Kindly have your forwarder contact the plant directly to arrange pick up.</p=
+><p><img src=3D"cid:logo001"></p></body></html>
+
+--===============6756927495703987017==
+Content-Type: image/png
+Content-Transfer-Encoding: base64
+Content-ID: <logo001>
+MIME-Version: 1.0
+Content-Disposition: inline
+
+iVBORw0KGgoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAA
+
+--===============6756927495703987017==--
+
+--===============9222031217408667933==--
+
+--===============2457839870161807701==
+Content-Type: application/pdf
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="PL20451.pdf"
+MIME-Version: 1.0
+
+JVBERi0xLjQKJSBQYWNraW5nIExpc3QgMjA0NTEgIFBPIDc0MDgyNTEKTG90IDA4NjYuMTkxMS4y
+NSBFeHAgMDUvMTkvMjAyOCAgSXRlbSA1NTExOTMxICBEdWUgMDIvMTAvMjAyNgolJUVPRgo=
+
+--===============2457839870161807701==--

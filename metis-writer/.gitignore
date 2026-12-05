@@ -1,0 +1,7 @@
+# derived / runtime — never commit
+__pycache__/
+*.pyc
+# the store is rebuilt by `python -m metis.cli init`; a live run would write
+# its own data here, so it stays out of git entirely
+data/
+.DS_Store

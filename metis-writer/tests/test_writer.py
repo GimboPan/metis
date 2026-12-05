@@ -1,0 +1,910 @@
+"""Proves the safety properties that are the entire point of the writer.
+
+Run:  python -m unittest -v   (from the metis-writer/ dir)
+"""
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from metis import seed, intake, timer          # noqa: E402
+from metis.emailfmt import parse_file, parse_text   # noqa: E402
+
+
+def _email(body, subject="Cascade confirm", sender="orders@cascade.example"):
+    return parse_text(f"Subject: {subject}\nFrom: {sender}\n---BODY---\n{body}\n")
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SAMPLES = os.path.join(os.path.dirname(HERE), "samples")
+NOW = "2026-06-30"
+
+
+class WriterSafety(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = os.path.join(self.tmp, "t.db")
+        self.st = seed.build(self.db)
+
+    def tearDown(self):
+        self.st.close()
+
+    # 1. a draft has ZERO effect on state -- fail-safe by construction
+    def test_propose_does_not_mutate_state(self):
+        before = self.st.line("CAS-041873-1")["status"]
+        eid = self.st.propose("CAS-041873-1", "confirmed",
+                              {"promised_date": "2026-04-21"},
+                              {"source": "unit"}, NOW)
+        self.assertEqual(self.st.event(eid)["state"], "draft")
+        self.assertEqual(self.st.line("CAS-041873-1")["status"], before)  # unchanged
+
+    # 2. propose refuses without provenance
+    def test_no_provenance_refused(self):
+        with self.assertRaises(ValueError):
+            self.st.propose("CAS-041873-1", "confirmed", {}, {}, NOW)
+
+    # 3. approve is the only path to a state change, and records who
+    def test_approve_commits_and_records(self):
+        eid = self.st.propose("CAS-041873-1", "confirmed",
+                              {"promised_date": "2026-04-21"},
+                              {"source": "unit"}, NOW)
+        ln = self.st.approve(eid, "Gimbo", NOW)
+        self.assertEqual(ln["status"], "confirmed")
+        self.assertEqual(ln["promised_date"], "2026-04-21")
+        self.assertEqual(self.st.event(eid)["approver"], "Gimbo")
+
+    # 4. undo of a committed event is exact
+    def test_undo_reverses(self):
+        eid = self.st.propose("CAS-041873-1", "confirmed",
+                              {"promised_date": "2026-04-21"},
+                              {"source": "unit"}, NOW)
+        self.st.approve(eid, "Gimbo", NOW)
+        ln = self.st.undo(eid, NOW)
+        self.assertEqual(ln["status"], "open")          # back to baseline
+        self.assertIsNone(ln["promised_date"])
+        self.assertEqual(self.st.event(eid)["state"], "reversed")
+
+    # 5. state is deterministic: same committed log -> same derived state
+    def test_determinism(self):
+        db2 = os.path.join(self.tmp, "t2.db")
+        st2 = seed.build(db2)
+        for st in (self.st, st2):
+            e = st.propose("CAS-041873-1", "confirmed",
+                          {"promised_date": "2026-04-21"}, {"source": "u"}, NOW)
+            st.approve(e, "x", NOW)
+        self.assertEqual(self.st.line("CAS-041873-1"),
+                         {**st2.line("CAS-041873-1")})
+        st2.close()
+
+    # 6. intake NEVER commits -- it only ever leaves drafts
+    def test_intake_never_auto_commits(self):
+        email = parse_file(os.path.join(SAMPLES, "sample_confirmation.eml"))
+        res = intake.run_intake(self.st, email, NOW)
+        self.assertTrue(res["proposals"])
+        for eid in res["proposals"]:
+            self.assertEqual(self.st.event(eid)["state"], "draft")
+        self.assertEqual(self.st.line("CAS-041873-1")["status"], "open")
+
+    # 6b. intake routes an unknown ref to a human instead of guessing
+    def test_intake_unmatched_routes_to_human(self):
+        email = parse_file(os.path.join(SAMPLES, "sample_unmatched.eml"))
+        res = intake.run_intake(self.st, email, NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertEqual(res["proposals"], [])
+
+    # 7. the silence timer fires for the silent line, not the recent one,
+    #    and stops once the line is confirmed
+    def test_silence_timer(self):
+        ex = {e["line_id"]: e for e in
+              [dict(x, line_id=x["po"]) for x in timer.confirm_exceptions(self.st, NOW)]}
+        pos = {x["po"] for x in timer.confirm_exceptions(self.st, NOW)}
+        self.assertIn("PO041873-1", pos)         # ordered 04-14, long silent
+        self.assertNotIn("PO041914-1", pos)      # ordered 06-28, within SLA
+        # confirm PO041873-1 -> it leaves the exception list
+        email = parse_file(os.path.join(SAMPLES, "sample_confirmation.eml"))
+        r = intake.run_intake(self.st, email, NOW)
+        self.st.approve(r["proposals"][0], "Gimbo", NOW)
+        pos2 = {x["po"] for x in timer.confirm_exceptions(self.st, NOW)}
+        self.assertNotIn("PO041873-1", pos2)
+
+
+    # --- red-team regressions -------------------------------------------------
+
+    # 8. bogus kind and empty date_change are refused at the gate
+    def test_kind_and_payload_validation(self):
+        with self.assertRaises(ValueError):
+            self.st.propose("CAS-041873-1", "delete_line", {}, {"s": 1}, NOW)
+        with self.assertRaises(ValueError):
+            self.st.propose("CAS-041873-1", "date_change", {}, {"s": 1}, NOW)
+
+    # 9. a reversal tombstone cannot itself be undone
+    def test_undo_of_reversal_refused(self):
+        e = self.st.propose("CAS-041873-1", "confirmed",
+                            {"promised_date": "2026-04-21"}, {"s": 1}, NOW)
+        self.st.approve(e, "G", NOW)
+        self.st.undo(e, NOW)                      # inserts reversal event #2
+        with self.assertRaises(ValueError):
+            self.st.undo(e + 1, NOW)              # undoing the tombstone must fail
+
+    # 10. replay honours the human's most-recent APPROVAL, not propose order
+    def test_decision_order_replay(self):
+        d1 = self.st.propose("CAS-041873-1", "date_change",
+                            {"promised_date": "2026-05-20"}, {"s": 1}, NOW)
+        d2 = self.st.propose("CAS-041873-1", "date_change",
+                            {"promised_date": "2026-05-01"}, {"s": 1}, NOW)
+        self.st.approve(d2, "G", "2026-06-01")    # approved first...
+        self.st.approve(d1, "G", "2026-06-02")    # ...but this is the later decision
+        self.assertEqual(self.st.line("CAS-041873-1")["promised_date"], "2026-05-20")
+
+    # 11. an ambiguous date routes to a human instead of a confident guess
+    def test_ambiguous_date_routes_to_human(self):
+        res = intake.run_intake(self.st, _email("Confirm PO041873-1 ready 03/04/26."), NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("ambiguous", res["reason"])
+
+    # 12. a line_ref that matches nothing does NOT fall back to a sibling
+    def test_wrong_lineref_routes_to_human(self):
+        res = intake.run_intake(self.st, _email("Confirm PO041873-7 ready 21/4/26."), NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertEqual(res["proposals"], [])
+
+    # 13. a bare PO covering multiple lines is ambiguous -> human
+    def test_bare_po_multiline_routes_to_human(self):
+        res = intake.run_intake(self.st, _email("Confirm PO041873 ready 21/4/26."), NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("lines", res["reason"])
+
+    # 14. a cancellation is never read as a confirmation
+    def test_cancellation_routes_to_human(self):
+        res = intake.run_intake(
+            self.st, _email("Please CANCEL PO041873-1 in full. Do not dispatch."), NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertEqual(res["proposals"], [])
+        self.assertEqual(self.st.line("CAS-041873-1")["status"], "open")
+
+
+def _kestrel(body, subject="Order 7408251"):
+    return _email(body, subject=subject, sender="dispatch@kestrel.example")
+
+
+class EXWShipRingCalibration(unittest.TestCase):
+    """The per-supplier calibration that turned the real-thread 弹开 into 接住:
+    7-digit refs in three spellings, ref normalization, ready-for-collection
+    vocabulary, Outlook thread slicing, '<ref> of N' qty, and the 48h booking
+    ring for a wedge=ship supplier."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.st = seed.build(os.path.join(self.tmp, "t.db"))
+
+    def tearDown(self):
+        self.st.close()
+
+    # 15. the full EXW-supplier sample: ready notice -> ready_for_collection
+    #     draft (NOT 'shipped'), one ref despite two spellings, qty from
+    #     "of 56", date from the latest message only
+    def test_ready_sample_end_to_end(self):
+        email = parse_file(os.path.join(SAMPLES, "sample_ready_kestrel.eml"))
+        res = intake.run_intake(self.st, email, NOW)
+        ex = res["extraction"]
+        self.assertFalse(res["unmatched"], res["reason"])
+        self.assertEqual(ex.message_type, "ready_notice")
+        self.assertEqual(ex.line_ref, "7408251")
+        self.assertEqual(ex.qty, 56)                      # "of 56", not 80x120x112
+        ev = self.st.event(res["proposals"][0])
+        self.assertEqual(ev["kind"], "ready_for_collection")
+        ln = self.st.approve(ev["event_id"], "Gimbo", NOW)
+        self.assertEqual(ln["status"], "ready_for_collection")
+        self.assertEqual(ln["ready_date"], "2026-07-14")  # 14/7/26, DMY
+
+    # 16. PO 7408251 == Order 7408251 == Po_7408251 — no "multiple refs" flag
+    def test_ref_spellings_normalize_to_one(self):
+        res = intake.run_intake(self.st, _kestrel(
+            "Order 7408251 is ready for collection. Reference Po_7408251 "
+            "on the booking. PO 7408251 packed, 56 units."), NOW)
+        self.assertFalse(res["unmatched"], res["reason"])
+        self.assertNotIn("multiple", str(res["reason"]))
+
+    # 17. a bare 7-digit ref works too
+    def test_bare_ref(self):
+        res = intake.run_intake(self.st, _kestrel(
+            "7409762 ready for collection, please arrange pickup. 120 units.",
+            subject="ready for collection"), NOW)
+        self.assertFalse(res["unmatched"], res["reason"])
+        ev = self.st.event(res["proposals"][0])
+        self.assertEqual(ev["line_id"], "KES-7409762")
+
+    # 18. a ready notice with NO date still drafts — ready_date = receipt day
+    def test_ready_without_date_defaults_to_now(self):
+        res = intake.run_intake(self.st, _kestrel(
+            "Order 7408251 of 56 spray units is ready for shipping, arrange pick up."), NOW)
+        self.assertFalse(res["unmatched"], res["reason"])
+        ln = self.st.approve(res["proposals"][0], "Gimbo", NOW)
+        self.assertEqual(ln["ready_date"], NOW)
+
+    # 19. Outlook From:/Sent: quote blocks are cut — the old message's
+    #     conflicting date and old ref never pollute the extraction
+    def test_outlook_thread_sliced(self):
+        res = intake.run_intake(self.st, _kestrel(
+            "Order 7408251 ready for collection from 14/7/26.\n"
+            "\n"
+            "From: Planning Team\n"
+            "Sent: Tuesday, 2 June 2026\n"
+            "Subject: RE: order\n"
+            "Please confirm 7351000 for 28/5/26."), NOW)
+        self.assertFalse(res["unmatched"], res["reason"])
+        ex = res["extraction"]
+        self.assertEqual(ex.message_type, "ready_notice")   # not 'confirmation'
+        self.assertEqual(ex.line_ref, "7408251")            # not 7351000
+        self.assertEqual(ex.promised_date, "2026-07-14")    # not 2026-05-28
+
+    # 20. the booking ring: ready + 48h silence = exception; booking clears it;
+    #     and wedge=ship means KESTREL never fires CONFIRM exceptions
+    def test_booking_ring_silence(self):
+        self.assertNotIn("KESTREL",
+                         {e["line_id"][:7] for e in timer.confirm_exceptions(self.st, NOW)})
+        eid = self.st.propose("KES-7408251", "ready_for_collection",
+                              {"ready_date": "2026-06-26"}, {"source": "unit"}, NOW)
+        self.st.approve(eid, "Gimbo", "2026-06-26")
+        self.assertEqual(timer.booking_exceptions(self.st, "2026-06-27"), [])  # within 48h
+        late = timer.booking_exceptions(self.st, NOW)                          # 4 days
+        self.assertEqual([e["line_id"] for e in late], ["KES-7408251"])
+        self.assertEqual(late[0]["ring"], "booking")
+        b = self.st.propose("KES-7408251", "booked", {}, {"source": "unit"}, NOW)
+        self.st.approve(b, "Gimbo", NOW)
+        self.assertEqual(timer.booking_exceptions(self.st, NOW), [])           # clock stopped
+
+    # 21b. a bare 7-digit number in a signature (postcode/phone fragment) must
+    #      not fight the prefixed ref — prefixed evidence outranks bare digits
+    def test_signature_postcode_not_a_second_ref(self):
+        res = intake.run_intake(self.st, _kestrel(
+            "Order 7408251 of 56 spray units is ready for shipping, arrange pick up.\n"
+            "Pick up address: 29 Harbour St, Seabird 4215550, Aotearoa."), NOW)
+        self.assertFalse(res["unmatched"], res["reason"])
+        self.assertEqual(res["extraction"].line_ref, "7408251")
+
+    # 21. undo of the ready event restores the baseline (ready_date cleared)
+    def test_ready_undo_exact(self):
+        eid = self.st.propose("KES-7408251", "ready_for_collection",
+                              {"ready_date": "2026-06-26"}, {"source": "unit"}, NOW)
+        self.st.approve(eid, "Gimbo", NOW)
+        ln = self.st.undo(eid, NOW)
+        self.assertEqual(ln["status"], "open")
+        self.assertIsNone(ln["ready_date"])
+
+
+class MailFileIntake(unittest.TestCase):
+    """Gap #1 from the 2026-12-04 mail-format test: the loader only read the
+    demo `---BODY---` format, so a standard .eml arrived with an EMPTY body and
+    a truncated subject and a .msg could not be read at all. Fixtures are
+    codename-only, realistic-shape mails built by tests/build_samples.py."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.st = seed.build(os.path.join(self.tmp, "t.db"))
+
+    def tearDown(self):
+        self.st.close()
+
+    def _read(self, name):
+        return parse_file(os.path.join(SAMPLES, name))
+
+    # 24. multipart MIME .eml: full folded subject, decoded body, sent date,
+    #     inline signature image dropped, an unparseable PDF kept by name, empty text
+    def test_eml_fields(self):
+        e = self._read("mail_ready_kestrel.eml")
+        self.assertTrue(e["subject"].endswith("documents attached for collection booking"))
+        self.assertEqual(e["sender"], "Dispatch Desk <dispatch@kestrel.example>")
+        self.assertEqual(e["date"], "2026-08-18")
+        self.assertIn("ready for shipping", e["body"])
+        self.assertNotIn("\r", e["body"])
+        self.assertEqual([a["filename"] for a in e["attachments"]], ["PL20451.pdf"])
+        self.assertEqual(e["attachments"][0]["text"], "")
+
+    # 25. end to end: the real-shape ready notice drafts ready_for_collection
+    #     on the right line — the quoted old PO, the signature's bare 7-digit
+    #     number and the PDF's expiry/due dates and item codes do not interfere
+    def test_eml_end_to_end(self):
+        e = self._read("mail_ready_kestrel.eml")
+        res = intake.run_intake(self.st, e, e["date"])
+        self.assertFalse(res["unmatched"], res["reason"])
+        ex = res["extraction"]
+        self.assertEqual(ex.message_type, "ready_notice")
+        self.assertEqual(ex.line_ref, "7408251")
+        ev = self.st.event(res["proposals"][0])
+        self.assertEqual((ev["kind"], ev["line_id"]), ("ready_for_collection", "KES-7408251"))
+        import json
+        self.assertEqual(json.loads(ev["payload"])["ready_date"], "2026-08-18")   # the mail's own day
+
+    # 26. HTML-only Outlook reply: tags become lines, so the From:/Sent: quote
+    #     block is still cut and only the latest message is read
+    def test_html_only_reply_sliced(self):
+        e = self._read("mail_htmlonly_kestrel.eml")
+        self.assertNotRegex(e["body"], r"</?(div|b|br|hr|html|body)\b")
+        res = intake.run_intake(self.st, e, e["date"])
+        self.assertFalse(res["unmatched"], res["reason"])
+        ex = res["extraction"]
+        self.assertEqual(ex.message_type, "confirmation")
+        self.assertEqual(ex.line_ref, "7409762")            # not the quoted 7351000
+        self.assertEqual(ex.promised_date, "2026-09-14")    # not the quoted 01/07/2026
+
+    # 27. Outlook .msg: same contract as .eml — subject, sender, sent date from
+    #     the property stream, body, a >4 KiB attachment (regular sectors) and
+    #     a text attachment that IS read; inline image dropped
+    def test_msg_fields_and_end_to_end(self):
+        e = self._read("mail_ready_kestrel.msg")
+        self.assertEqual(e["subject"], "Sets from plant - Delivery# 20451 / PO# 7408251 - Sea Freight")
+        self.assertEqual(e["sender"], "Dispatch Desk <dispatch@kestrel.example>")
+        self.assertEqual(e["date"], "2026-08-18")
+        self.assertIn("ready for shipping", e["body"])
+        names = {a["filename"]: a["text"] for a in e["attachments"]}
+        self.assertEqual(set(names), {"PL20451.pdf", "note.txt"})
+        self.assertEqual(names["PL20451.pdf"], "")
+        self.assertEqual(names["note.txt"], "Pallets are stackable.")
+        res = intake.run_intake(self.st, e, e["date"])
+        self.assertFalse(res["unmatched"], res["reason"])
+        self.assertEqual(self.st.event(res["proposals"][0])["line_id"], "KES-7408251")
+
+    # 28. a damaged .msg is refused loudly (ValueError -> CLI "refused"), never half-read
+    def test_damaged_msg_refused(self):
+        from metis.emailfmt import parse_bytes
+        with open(os.path.join(SAMPLES, "mail_ready_kestrel.msg"), "rb") as f:
+            data = f.read()
+        with self.assertRaises(ValueError):
+            parse_bytes(data[:700])
+
+    # 29. the demo format is still sniffed as demo — old samples unchanged
+    def test_demo_format_still_read(self):
+        e = self._read("sample_ready_kestrel.eml")
+        self.assertEqual(e["subject"], "Order 7408251 - ready for shipping")
+        self.assertNotIn("date", e)
+
+    # 30. CLI: intake without --now uses the mail's own sent date
+    def test_cli_now_defaults_to_sent_date(self):
+        import contextlib
+        import io
+        from metis import cli
+        old_db = cli.DB
+        cli.DB = os.path.join(self.tmp, "cli.db")
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.main(["init"])
+                cli.main(["intake", os.path.join(SAMPLES, "mail_ready_kestrel.eml")])
+            st = cli._store()
+            ev = st.events(state="draft")[0]
+            self.assertEqual(ev["created_at"], "2026-08-18")
+            st.close()
+        finally:
+            cli.DB = old_db
+
+
+def _with_atts(body, atts, subject="Order 7408251", sender="dispatch@kestrel.example"):
+    """demo-format mail with text attachments: [(filename, text), ...]"""
+    raw = f"Subject: {subject}\nFrom: {sender}\n---BODY---\n{body}\n"
+    for name, text in atts:
+        raw += f"---ATTACHMENT: {name}---\n{text}\n"
+    return parse_text(raw)
+
+
+INV_TEXT = """COMMERCIAL INVOICE
+Invoice No: 23686
+Invoice Date: 18-Aug-2026
+Your Order No.: 7408251
+Vendor 9900823
+Item 5511931 Spray tip set 11 PKT USD 452.10
+Payment terms: Net 45 days  -  amount due is payable by the due date
+Due Date: 02/10/2026
+Total amount due USD 4,973.10"""
+
+PO_TEXT = """PURCHASE ORDER 7409762
+Item 5511931 Spray tip set 120 EA  required 20/08/2026
+Terms: this order will be cancelled if goods are not delivered within
+14 days of the deliver-by date. Do not ship short without approval."""
+
+
+class TypedAttachments(unittest.TestCase):
+    """Gap #2 from the 2026-12-04 mail-format test: attachment text poisoned
+    the extractor (expiry/due dates -> conflicting dates, item & vendor codes
+    -> extra PO refs, our PO's T&C -> cancellation, an attached invoice ->
+    'invoice'). Attachments are now typed documents; only an order
+    acknowledgement is read like body text."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.st = seed.build(os.path.join(self.tmp, "t.db"))
+
+    def tearDown(self):
+        self.st.close()
+
+    # 31. classification: filename first, else the document's own title
+    def test_classify(self):
+        from metis import documents as D
+        cases = [("PL20451.pdf", "", D.PACKING_LIST), ("INV23686.pdf", "", D.INVOICE),
+                 ("COC_0866.pdf", "", D.COC), ("PO7409762.pdf", "", D.PURCHASE_ORDER),
+                 ("confirmation_PO041873.txt", "", D.ORDER_ACK),
+                 ("scan001.pdf", "TAX INVOICE\nPurchase Order No 7408251", D.INVOICE),
+                 ("scan002.pdf", "CERTIFICATE OF CONFORMANCE\ninvoice 23686", D.COC),
+                 ("image001.png", "", D.OTHER), ("note.txt", "Pallets are stackable.", D.OTHER)]
+        for name, text, kind in cases:
+            self.assertEqual(D.classify({"filename": name, "text": text}), kind, name)
+
+    # 32. THE poison case: a ready notice with an invoice attached stays a
+    #     ready notice; the invoice's due date, item code and vendor code do
+    #     not become conflicting dates / extra refs
+    def test_attached_invoice_does_not_poison(self):
+        res = intake.run_intake(self.st, _with_atts(
+            "Order 7408251 is ready for shipping from 14/7/26, please arrange pick up.",
+            [("INV23686.pdf", INV_TEXT)]), NOW)
+        ex = res["extraction"]
+        self.assertFalse(res["unmatched"], res["reason"])
+        self.assertEqual(ex.message_type, "ready_notice")
+        self.assertEqual(ex.line_ref, "7408251")
+        self.assertEqual(ex.promised_date, "2026-07-14")
+        inv = ex.documents[0]["fields"]
+        self.assertEqual(inv["po_refs"], ["7408251"])          # labelled ref only
+        self.assertEqual(inv["invoice_date"]["iso"], "2026-08-18")
+        self.assertIsNone(inv["due_date"]["iso"])             # 02/10/2026: two readings, kept raw
+        self.assertEqual((inv["currency"], inv["total"], inv["terms_days"]), ("USD", 4973.10, 45))
+        self.assertEqual(inv["lines"], [{"item": "5511931", "qty": 11, "uom": "PKT", "po": "7408251"}])
+        prov = __import__("json").loads(self.st.event(res["proposals"][0])["provenance"])
+        self.assertEqual([d["kind"] for d in prov["documents"]], ["invoice"])
+
+    # 33. our own PO attached (its T&C say "will be cancelled", "do not ship")
+    #     to a supplier's confirmation: a confirmation, never a cancellation
+    def test_po_terms_not_a_cancellation(self):
+        res = intake.run_intake(self.st, _with_atts(
+            "We confirm order 7409762, dispatch date 14/9/26.",
+            [("PO7409762.pdf", PO_TEXT)], subject="RE: NEW PO 7409762"), NOW)
+        self.assertFalse(res["unmatched"], res["reason"])
+        self.assertEqual(res["extraction"].message_type, "confirmation")
+        self.assertEqual(res["extraction"].promised_date, "2026-09-14")   # not 20/08/2026
+
+    # 34. "avoid" is not "void" — cancel vocabulary is word-bounded now
+    def test_avoid_is_not_void(self):
+        res = intake.run_intake(self.st, _kestrel(
+            "Order 7408251 is ready for collection, please book promptly to avoid storage charges."), NOW)
+        self.assertEqual(res["extraction"].message_type, "ready_notice")
+        self.assertFalse(res["unmatched"], res["reason"])
+
+    # 35. a genuine cancellation still dominates
+    def test_real_cancellation_still_caught(self):
+        res = intake.run_intake(self.st, _kestrel(
+            "Please cancel order 7408251, it was confirmed for 14/7/26 but is no longer needed."), NOW)
+        self.assertEqual(res["extraction"].message_type, "cancellation")
+        self.assertTrue(res["unmatched"])
+
+    # 36. signature block cut at the sign-off: a bare-ref body no longer fights
+    #     the bare postcode, and "Dispatch Desk" adds no shipment vocabulary
+    def test_signature_block_ignored(self):
+        res = intake.run_intake(self.st, _kestrel(
+            "7409762 ready for collection, please arrange pickup.\n\n"
+            "Kind regards,\nDispatch Desk | Kestrel Coatings\nPort Kestrel 7712345",
+            subject="ready for collection"), NOW)
+        self.assertFalse(res["unmatched"], res["reason"])
+        self.assertEqual(res["extraction"].line_ref, "7409762")
+        self.assertEqual(res["extraction"].message_type, "ready_notice")
+
+    # 37. a mail that names no PO but attaches a packing list that does:
+    #     the document's LABELLED ref is a fallback (just over the floor)
+    def test_ref_fallback_from_packing_list(self):
+        res = intake.run_intake(self.st, _with_atts(
+            "Please find attached documents, goods are ready for shipping. "
+            "Kindly arrange pick up.",
+            [("PL20451.pdf", "PACKING LIST\nCustomer PO: 7408251\nVendor No. 9900823\n"
+                             "Item 5511931 Spray tip set 11 PKT")], subject="documents attached"), NOW)
+        self.assertFalse(res["unmatched"], res["reason"])
+        ex = res["extraction"]
+        self.assertEqual(ex.line_ref, "7408251")              # not item 5511931 / vendor 9900823
+        self.assertEqual(ex.confidence["ref"], 0.7)
+        self.assertTrue(ex.evidence["ref"].startswith("attachment:PL20451.pdf"))
+
+    # 38. the mail says one PO, its packing list another -> a human looks
+    def test_document_ref_mismatch_routes_to_human(self):
+        res = intake.run_intake(self.st, _with_atts(
+            "Order 7408251 is ready for shipping, please arrange pick up.",
+            [("PL20451.pdf", "PACKING LIST\nCustomer PO: 7409762\nItem 5511931 11 PKT")]), NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("references PO 7409762", res["reason"])
+
+    # 39. a packing list covering two POs with no PO in the mail -> a human
+    def test_multi_po_documents_route_to_human(self):
+        res = intake.run_intake(self.st, _with_atts(
+            "Documents attached, ready for shipping.",
+            [("PL20451.pdf", "PACKING LIST\nPO 7408251\nPO 7409762")], subject="documents"), NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("several POs", res["reason"])
+
+    # 40. real PDF bytes end to end (needs the optional pdfplumber): three
+    #     typed documents, a clean ready draft, nothing from the PDFs in state
+    @unittest.skipUnless(__import__("metis.mailreader", fromlist=["x"]).pdf_reader_available(),
+                         "pdfplumber not installed")
+    def test_real_pdf_documents_end_to_end(self):
+        e = parse_file(os.path.join(SAMPLES, "mail_ready_docs_kestrel.eml"))
+        res = intake.run_intake(self.st, e, e["date"])
+        self.assertFalse(res["unmatched"], res["reason"])
+        ex = res["extraction"]
+        kinds = {d["filename"]: d for d in ex.documents}
+        self.assertEqual({k: d["kind"] for k, d in kinds.items()},
+                         {"PL20451.pdf": "packing_list", "INV23686.pdf": "invoice", "COC_0866.pdf": "coc"})
+        pl = kinds["PL20451.pdf"]["fields"]
+        self.assertEqual((pl["doc_no"], pl["gross_kg"], pl["pallets"]), ("20451", 1178, 7))
+        self.assertEqual(pl["lots"][0]["expiry"]["iso"], "2028-05-19")   # M/D, unambiguous
+        self.assertEqual(kinds["COC_0866.pdf"]["fields"]["manufactured"]["iso"], "2025-05-19")
+        ln = self.st.approve(res["proposals"][0], "Gimbo", e["date"])
+        self.assertEqual((ln["status"], ln["ready_date"]), ("ready_for_collection", "2026-08-18"))
+        self.assertIsNone(ln["promised_date"])                # no document date leaked into state
+
+    # 41. without pdfplumber a PDF is simply unread — the mail still flows
+    def test_without_pdf_reader_pdf_is_unread(self):
+        from unittest import mock
+        with mock.patch.dict(sys.modules, {"pdfplumber": None}):
+            e = parse_file(os.path.join(SAMPLES, "mail_ready_docs_kestrel.eml"))
+        self.assertTrue(all(a["text"] == "" for a in e["attachments"]))
+        res = intake.run_intake(self.st, e, e["date"])
+        self.assertFalse(res["unmatched"], res["reason"])
+        self.assertEqual([d["read"] for d in res["extraction"].documents], [False] * 3)
+
+
+def _prov(st, eid):
+    return __import__("json").loads(st.event(eid)["provenance"])
+
+
+class MultiPOAndLines(unittest.TestCase):
+    """Gap #3 from the 2026-12-04 mail-format test: one mail about several
+    POs, and a supplier that names a multi-line PO by its number only, were
+    both refused outright. Now each PO / line is resolved — all or nothing —
+    and WHICH lines of a PO a ready notice covers comes from the packing
+    list's item rows, never from a guess."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.st = seed.build(os.path.join(self.tmp, "t.db"))
+
+    def tearDown(self):
+        self.st.close()
+
+    def _lines_of(self, res):
+        return sorted(self.st.event(e)["line_id"] for e in res["proposals"])
+
+    # 42. one sentence about two POs -> a draft for each, same ready date
+    def test_two_pos_one_statement(self):
+        res = intake.run_intake(self.st, _kestrel(
+            "Orders 7408251 and 7409762 are ready for shipping from 14/7/26, please arrange pick up."), NOW)
+        self.assertFalse(res["unmatched"], res["reason"])
+        self.assertEqual(self._lines_of(res), ["KES-7408251", "KES-7409762"])
+        for e in res["proposals"]:
+            self.assertEqual(__import__("json").loads(self.st.event(e)["payload"]),
+                             {"ready_date": "2026-07-14"})
+            self.assertEqual(_prov(self.st, e)["batch"]["refs"], ["7408251", "7409762"])
+
+    # 43. "A is ready. B will follow" -> B is NOT ready: a human, no drafts
+    def test_second_po_without_own_statement(self):
+        res = intake.run_intake(self.st, _kestrel(
+            "Order 7408251 is ready for shipping, please arrange pick up. "
+            "Order 7409762 will follow next week."), NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("nothing of its own about 7409762", res["reason"])
+        self.assertEqual(res["proposals"], [])
+
+    # 44. different statements about different POs -> a human
+    def test_different_statements_per_po(self):
+        res = intake.run_intake(self.st, _kestrel(
+            "Order 7408251 is ready for shipping. Order 7409762 is delayed to 1/9/26."), NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("different things", res["reason"])
+
+    # 45. POs listed in the subject, the statement in the body -> covers both
+    def test_subject_lists_pos_body_states(self):
+        res = intake.run_intake(self.st, _kestrel(
+            "Goods are packed and ready for shipping, please arrange pick up.",
+            subject="PO# 7408251 / 7409762"), NOW)
+        self.assertFalse(res["unmatched"], res["reason"])
+        self.assertEqual(self._lines_of(res), ["KES-7408251", "KES-7409762"])
+
+    # 46. all or nothing: one unknown PO stops the whole mail, no partial drafts
+    def test_unknown_po_blocks_whole_mail(self):
+        res = intake.run_intake(self.st, _kestrel(
+            "Orders 7408251 and 3299999 are ready for shipping, please arrange pick up."), NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("3299999", res["reason"])
+        self.assertEqual(self.st.events(), [])
+
+    # 47. the mail mentions two POs, the packing list covers one -> a human
+    def test_po_not_covered_by_document(self):
+        res = intake.run_intake(self.st, _with_atts(
+            "Orders 7408251 and 7409762 are ready for shipping, please arrange pick up.",
+            [("PL20451.pdf", "PACKING LIST\nCustomer PO: 7408251\nItem 5511931 Spray tip set 56 EA")]), NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("no attached document covers it", res["reason"])
+
+    # 48. a 3-line PO named by number only + a packing list listing 2 items:
+    #     drafts for exactly those 2 lines; the 3rd untouched and recorded
+    def test_multiline_po_lines_from_packing_list(self):
+        res = intake.run_intake(self.st, _with_atts(
+            "Order 7410355 is ready for shipping, please arrange pick up.",
+            [("PL20480.pdf", "PACKING LIST\nCustomer PO: 7410355\n"
+                             "Item 5511931 Spray tip set 11 PKT\n"
+                             "Item 5511946 Extension line 40 EA")], subject="Order 7410355"), NOW)
+        self.assertFalse(res["unmatched"], res["reason"])
+        self.assertEqual(self._lines_of(res), ["KES-7410355-1", "KES-7410355-2"])
+        p1 = next(_prov(self.st, e) for e in res["proposals"]
+                  if self.st.event(e)["line_id"] == "KES-7410355-1")
+        self.assertEqual((p1["observed_line_qty"], p1["observed_uom"]), (11, "PKT"))
+        self.assertEqual(p1["po_lines_not_in_document"], ["KES-7410355-3"])
+
+    # 49. the same ready notice WITHOUT a packing list -> which lines? a human
+    def test_multiline_po_ready_without_document(self):
+        res = intake.run_intake(self.st, _kestrel(
+            "Order 7410355 is ready for shipping, please arrange pick up.", subject="Order 7410355"), NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("covers 3 lines and no packing list", res["reason"])
+
+    # 50. a confirmation of the PO by number is a whole-PO statement
+    def test_multiline_po_confirmation_covers_all_lines(self):
+        res = intake.run_intake(self.st, _kestrel(
+            "Order 7410355 has been confirmed for despatch on 14/9/26.", subject="RE: NEW PO 7410355"), NOW)
+        self.assertFalse(res["unmatched"], res["reason"])
+        self.assertEqual(self._lines_of(res), ["KES-7410355-1", "KES-7410355-2", "KES-7410355-3"])
+        for e in res["proposals"]:
+            self.assertIn("whole PO 7410355", _prov(self.st, e)["applies_to"])
+
+    # 51. a packing-list item that is not on the PO -> a human
+    def test_packing_list_item_not_on_po(self):
+        res = intake.run_intake(self.st, _with_atts(
+            "Order 7410355 is ready for shipping, please arrange pick up.",
+            [("PL20480.pdf", "PACKING LIST\nCustomer PO: 7410355\nItem 2899999 Mystery part 5 EA")],
+            subject="Order 7410355"), NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("2899999, which is not on PO 7410355", res["reason"])
+
+    # 52. a line-level supplier confirming two lines in one sentence -> two drafts;
+    #     its bare PO is still ambiguous (test 13 unchanged)
+    def test_line_level_refs_fan_out(self):
+        res = intake.run_intake(self.st, _email("Confirm PO041873-1 and PO041873-2 ready 21/4/26."), NOW)
+        self.assertFalse(res["unmatched"], res["reason"])
+        self.assertEqual(self._lines_of(res), ["CAS-041873-1", "CAS-041873-2"])
+
+    # 53. packing-list rows take the PO of the section header above them, or
+    #     their own; a header naming two POs leaves rows unattributed
+    def test_row_po_attribution(self):
+        from metis import documents as D, profiles
+        prof = profiles.get("KESTREL")
+        rows = D._lines("PO 7409762\nItem 5511931 Set 120 EA\nPO 7410355 5511958 Clamp 10 EA\n"
+                        "PO 7408251 / PO 7410355\nItem 5511946 Line 40 EA", prof)
+        self.assertEqual([(r["item"], r["po"]) for r in rows],
+                         [("5511931", "7409762"), ("5511958", "7410355"), ("5511946", None)])
+
+    # 54. real PDF, one shipment for two POs (one of them 2 of 3 lines),
+    #     end to end through approval
+    @unittest.skipUnless(__import__("metis.mailreader", fromlist=["x"]).pdf_reader_available(),
+                         "pdfplumber not installed")
+    def test_real_multi_po_packing_list_end_to_end(self):
+        e = parse_file(os.path.join(SAMPLES, "mail_ready_multi_kestrel.eml"))
+        res = intake.run_intake(self.st, e, e["date"])
+        self.assertFalse(res["unmatched"], res["reason"])
+        self.assertEqual(self._lines_of(res), ["KES-7409762", "KES-7410355-1", "KES-7410355-3"])
+        for eid in res["proposals"]:
+            self.st.approve(eid, "Gimbo", e["date"])
+        status = {ln["line_id"]: ln["status"] for ln in self.st.lines()}
+        self.assertEqual(status["KES-7410355-2"], "open")          # not on the packing list
+        self.assertEqual(status["KES-7410355-1"], "ready_for_collection")
+        self.assertEqual(status["KES-7409762"], "ready_for_collection")
+
+    # 55. a pre-gap-3 database (no item_code column) is migrated in place
+    def test_old_database_migrated(self):
+        import sqlite3
+        from metis.store import Store
+        path = os.path.join(self.tmp, "old.db")
+        db = sqlite3.connect(path)
+        db.executescript("CREATE TABLE delivery_lines (line_id TEXT PRIMARY KEY, supplier_id TEXT, "
+                         "po_ref TEXT, line_ref TEXT, description TEXT, qty_ordered INTEGER, "
+                         "order_date TEXT, status TEXT, promised_date TEXT, ready_date TEXT, updated_at TEXT);")
+        db.close()
+        st = Store(path)
+        cols = {r["name"] for r in st.db.execute("PRAGMA table_info(delivery_lines)")}
+        st.close()
+        self.assertIn("item_code", cols)
+
+
+def _fwd(body, subject="Shipment update"):
+    return _email(body, subject=subject, sender="Ops <ops@pelican-freight.example>")
+
+
+def _own(body, subject="RE: order", to="orders@kestrel.example"):
+    return parse_text(f"Subject: {subject}\nFrom: Planning Team <planning@buyer.example>\n"
+                      f"To: {to}\n---BODY---\n{body}\n")
+
+
+BOOKING = ("Booking confirmed: collection from Kestrel Coatings is booked for 20/8/26.\n"
+           "Vessel ETD 25/8/26, ETA Auckland 20/9/26.\nYour ref: PO 7408251\nJob no: AKL1234567")
+
+
+class PartiesForwarderAndOwn(unittest.TestCase):
+    """Gap #4 from the 2026-12-04 mail-format test: there was no party model.
+    The forwarder (booked / departed / ETA) could write nothing — its mail
+    names the supplier, so it was misread as a SUPPLIER mail — and our own
+    outgoing PO came out as "unknown supplier" (its T&C even read as a
+    cancellation). The sender now decides how a mail is read."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.st = seed.build(os.path.join(self.tmp, "t.db"))
+
+    def tearDown(self):
+        self.st.close()
+
+    def _commit(self, line_id, kind, payload, day="2026-08-18"):
+        eid = self.st.propose(line_id, kind, payload, {"source": "unit"}, day)
+        return self.st.approve(eid, "Gimbo", day)
+
+    def _ready(self, *line_ids):
+        for lid in line_ids:
+            self._commit(lid, "ready_for_collection", {"ready_date": "2026-08-18"})
+
+    # 56. our outgoing new PO (T&C full of "cancelled" / "do not ship"): ours,
+    #     not a supplier mail, not a cancellation — nothing written
+    def test_outgoing_po_is_ours_and_ignored(self):
+        e = parse_file(os.path.join(SAMPLES, "mail_outgoing_po.eml"))
+        self.assertEqual(e["to"], "Orders <orders@kestrel.example>, Purchasing <purchasing@buyer.example>")
+        res = intake.run_intake(self.st, e, e["date"])
+        ex = res["extraction"]
+        self.assertTrue(res["ignored"])
+        self.assertFalse(res["unmatched"])
+        self.assertEqual((ex.party, ex.supplier_id, ex.message_type, ex.refs),
+                         ("own", "KESTREL", "outgoing_po", ["7409762"]))
+        self.assertEqual(self.st.events(), [])
+
+    # 57. an outgoing PO the tracker has never heard of -> a human adds it
+    def test_outgoing_po_unknown_to_tracker(self):
+        res = intake.run_intake(self.st, _own(
+            "Please find attached our new PO 3277777, kindly confirm.", subject="NEW PO 3277777"), NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("3277777 is not in the tracker", res["reason"])
+
+    # 58. our own forward of a supplier's ready notice is still OUR mail:
+    #     the supplier's words inside it are not drafted a second time
+    def test_our_forward_of_supplier_mail_ignored(self):
+        res = intake.run_intake(self.st, _own(
+            "Hi, please arrange collection.\n\nFrom: Dispatch <dispatch@kestrel.example>\n"
+            "Sent: Tuesday, 18 August 2026\nOrder 7408251 is ready for shipping.",
+            subject="FW: Order 7408251 ready", to="ops@pelican-freight.example"), NOW)
+        self.assertTrue(res["ignored"])
+        self.assertEqual(self.st.events(), [])
+
+    # 59. the real own domain is supplied at run time, never committed
+    def test_own_domain_from_environment(self):
+        from unittest import mock
+        from metis import profiles
+        self.assertEqual(profiles.detect_party("me@realco.example")[0], None)
+        with mock.patch.dict(os.environ, {"METIS_OWN_DOMAINS": "@realco.example"}):
+            self.assertEqual(profiles.detect_party("Me <me@realco.example>")[0], "own")
+
+    # 60. forwarder booking after the ready notice -> booked, with ETD/ETA,
+    #     pickup date and booking ref; the job no.'s digits are not a PO; the
+    #     booking ring is cleared on approval
+    def test_forwarder_booking_end_to_end(self):
+        self._ready("KES-7408251")
+        self.assertEqual(len(timer.booking_exceptions(self.st, "2026-08-25")), 1)
+        e = parse_file(os.path.join(SAMPLES, "mail_forwarder_booking.eml"))
+        res = intake.run_intake(self.st, e, e["date"])
+        self.assertFalse(res["unmatched"], res["reason"])
+        ex = res["extraction"]
+        self.assertEqual((ex.party, ex.forwarder_id, ex.supplier_id, ex.refs),
+                         ("forwarder", "PELICAN", "KESTREL", ["7408251"]))
+        ev = self.st.event(res["proposals"][0])
+        self.assertEqual((ev["line_id"], ev["kind"]), ("KES-7408251", "booked"))
+        self.assertEqual(__import__("json").loads(ev["payload"]),
+                         {"etd": "2026-08-25", "eta": "2026-09-20",
+                          "pickup_date": "2026-08-20", "booking_ref": "AKL1234567"})
+        self.assertEqual(_prov(self.st, ev["event_id"])["party"], "forwarder:PELICAN")
+        ln = self.st.approve(ev["event_id"], "Gimbo", e["date"])
+        self.assertEqual((ln["status"], ln["etd"], ln["eta"]), ("booked", "2026-08-25", "2026-09-20"))
+        self.assertEqual(timer.booking_exceptions(self.st, "2026-08-25"), [])
+
+    # 61. forwarder says booked but the supplier never said ready -> a human
+    def test_forwarder_booking_before_ready_routes_to_human(self):
+        res = intake.run_intake(self.st, _fwd(BOOKING), NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("record the supplier's ready notice first", res["reason"])
+
+    # 62. revised ETA on a booked line: eta moves, status stays booked
+    def test_forwarder_eta_revision(self):
+        self._ready("KES-7408251")
+        self._commit("KES-7408251", "booked", {"eta": "2026-09-15"})
+        res = intake.run_intake(self.st, _fwd(
+            "Please note the ETA is revised from 15/9/26 to 22/9/26 due to a vessel delay.\n"
+            "Your ref: PO 7408251"), NOW)
+        self.assertFalse(res["unmatched"], res["reason"])
+        ev = self.st.event(res["proposals"][0])
+        self.assertEqual(ev["kind"], "transit_update")
+        ln = self.st.approve(ev["event_id"], "Gimbo", "2026-08-26")   # decided after the booking
+        self.assertEqual((ln["status"], ln["eta"]), ("booked", "2026-09-22"))
+
+    # 63. departed -> shipped / in transit; supplier inferred from the labelled
+    #     ref alone when the mail never names it
+    def test_forwarder_departed_supplier_inferred(self):
+        self._ready("KES-7408251")
+        res = intake.run_intake(self.st, _fwd(
+            "Your shipment has departed the origin port on board, ETA 20/9/26.\n"
+            "Customer ref: PO 7408251"), NOW)
+        self.assertFalse(res["unmatched"], res["reason"])
+        ex = res["extraction"]
+        self.assertEqual((ex.supplier_id, ex.confidence["supplier"]), ("KESTREL", 0.75))
+        ln = self.st.approve(res["proposals"][0], "Gimbo", "2026-08-26")   # decided after the ready
+        self.assertEqual((ln["status"], ln["eta"]), ("in_transit", "2026-09-20"))
+
+    # 64. a forwarder quote is not a booking: nothing written, clock keeps running
+    def test_forwarder_quote_ignored(self):
+        self._ready("KES-7408251")
+        res = intake.run_intake(self.st, _fwd(
+            "Please find our quotation for the collection from Kestrel Coatings, "
+            "your ref PO 7408251. Rates valid 14 days."), NOW)
+        self.assertTrue(res["ignored"])
+        self.assertIn("booking clock keeps running", res["reason"])
+        self.assertEqual(len(timer.booking_exceptions(self.st, "2026-08-25")), 1)
+
+    # 65. a multi-line PO: the booking lands on the lines that are ready, the
+    #     open one is left alone and recorded
+    def test_forwarder_booking_multiline_po(self):
+        self._ready("KES-7410355-1", "KES-7410355-3")
+        res = intake.run_intake(self.st, _fwd(
+            "Collection from Kestrel Coatings is booked for 20/8/26. Your ref: PO 7410355"), NOW)
+        self.assertFalse(res["unmatched"], res["reason"])
+        lines = sorted(self.st.event(e)["line_id"] for e in res["proposals"])
+        self.assertEqual(lines, ["KES-7410355-1", "KES-7410355-3"])
+        self.assertEqual(_prov(self.st, res["proposals"][0])["po_lines_not_in_shipment"],
+                         ["KES-7410355-2"])
+
+    # 66. an ambiguous ETA is flagged, never guessed
+    def test_forwarder_ambiguous_eta(self):
+        self._ready("KES-7408251")
+        res = intake.run_intake(self.st, _fwd(
+            "Collection from Kestrel Coatings booked. ETA 03/04/27. Your ref: PO 7408251"), NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("ambiguous eta", res["reason"])
+
+    # 67. "ETA TBA" does not borrow the next date on the line
+    def test_forwarder_eta_tba(self):
+        self._ready("KES-7408251")
+        res = intake.run_intake(self.st, _fwd(
+            "Booking confirmed, ETA TBA, collection booked for 20/8/26. Your ref: PO 7408251"), NOW)
+        self.assertFalse(res["unmatched"], res["reason"])
+        self.assertEqual(res["extraction"].transit.get("pickup_date"), "2026-08-20")
+        self.assertNotIn("eta", res["extraction"].transit)
+
+    # 68. without a label nothing in a forwarder mail is a PO
+    def test_forwarder_bare_numbers_not_refs(self):
+        res = intake.run_intake(self.st, _fwd(
+            "Booking confirmed for Kestrel Coatings, job AKL7408251, container MSKU7408251."), NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertIn("names no PO of ours", res["reason"])
+
+    # 69. .msg recipients are read; an older database gains etd/eta in place
+    def test_msg_recipients_and_migration(self):
+        e = parse_file(os.path.join(SAMPLES, "mail_ready_kestrel.msg"))
+        self.assertEqual(e["to"], "Planning Team <planning@buyer.example>")
+        import sqlite3
+        from metis.store import Store
+        path = os.path.join(self.tmp, "old.db")
+        db = sqlite3.connect(path)
+        db.executescript("CREATE TABLE delivery_lines (line_id TEXT PRIMARY KEY, supplier_id TEXT, "
+                         "po_ref TEXT, line_ref TEXT, description TEXT, item_code TEXT, qty_ordered INTEGER, "
+                         "order_date TEXT, status TEXT, promised_date TEXT, ready_date TEXT, updated_at TEXT);")
+        db.close()
+        st = Store(path)
+        cols = {r["name"] for r in st.db.execute("PRAGMA table_info(delivery_lines)")}
+        st.close()
+        self.assertTrue({"etd", "eta"} <= cols)
+
+    # 70. undo of a forwarder event restores the line exactly (eta cleared)
+    def test_forwarder_event_undo_exact(self):
+        self._ready("KES-7408251")
+        eid = self.st.propose("KES-7408251", "booked", {"eta": "2026-09-20"}, {"source": "unit"}, NOW)
+        self.st.approve(eid, "Gimbo", NOW)
+        ln = self.st.undo(eid, NOW)
+        self.assertEqual((ln["status"], ln["eta"]), ("ready_for_collection", None))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

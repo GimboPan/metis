@@ -1,0 +1,510 @@
+"""The reader — email -> structured fields, calibrated by supplier profile.
+
+Deliberately survives the four traps that broke the simulator:
+  1. data lives in ATTACHMENTS, not just the body — but since the 2026-12-04
+     mail-format test, attachments are TYPED first (documents.py): only an
+     order acknowledgement is read like body text; packing lists, invoices
+     and COCs are parsed into labelled fields and only cross-check the ref
+  2. dates as D/M/YY  (21/4/26)  alongside a header M/D/YYYY  (4/21/2026)
+  3. line refs like  PO041873-1  (not a clean PO-YYYY-NNNN)
+  4. no clean message_type -> it must be inferred
+
+And — after a red-team pass — it now REFUSES to be confidently wrong. Anything it
+can't read unambiguously sets `needs_human=True` with a reason, and `intake`
+turns that into "route to a human" instead of a plausible-looking bad draft:
+  - a genuinely ambiguous date (03/04/26)          -> flag, don't guess
+  - two conflicting dates                            -> flag
+  - more than one distinct PO ref                    -> flag
+  - a cancellation quoting an old confirmation        -> flag (never 'confirmed')
+This is a DETERMINISTIC regex/keyword extractor with per-field confidence, and a
+plug point: swap `extract()` for an LLM extractor later; the writer downstream
+neither knows nor cares which produced the draft.
+"""
+import re
+from dataclasses import dataclass, field
+
+from . import documents, profiles
+
+# cancellation is checked FIRST and dominates — a cancel that quotes an old
+# "confirmed ... ready for dispatch" must never be read as a confirmation.
+# ready_notice is distinct from shipment_notice: EXW "ready for collection"
+# means nothing has moved yet — OUR side owes a booking, so it must not be
+# read as "shipped".
+TYPE_HINTS = {
+    "confirmation": ["confirm", "acknowledg", "we can supply", "order accepted"],
+    "ready_notice": ["ready for collection", "ready for shipping", "ready for pick",
+                     "arrange pick up", "arrange pickup", "arrange collection"],
+    "shipment_notice": ["dispatch", "shipped", "shipment", "asn", "collected",
+                         "awb", "tracking"],
+    "reschedule": ["reschedul", "delay", "delayed", "revised", "new date", "push", "slip"],
+    "invoice": ["invoice", "amount due", "payable"],
+}
+# word-bounded: "avoid storage charges" is not a "void", and a cancellation
+# CLAUSE in our own PO's T&C no longer reaches here at all (see documents.py)
+CANCEL_HINTS = [r"\bcancel", r"\bwithdr[ae]w", r"\bdo not ship", r"\bdo not dispatch",
+                r"\bvoid(?:ed)?\b", r"\brescind"]
+
+# a line that is ONLY a sign-off: everything after it is the signature block,
+# whose job titles ("Dispatch Desk"), postcodes and phone runs are not data.
+# Bare "Thanks," is deliberately absent — it opens real messages too.
+_SIGNOFF = re.compile(
+    r"^(?:(?:many\s+)?thanks?(?:\s+you)?\s*(?:&|and)?\s*)?(?:(?:kind|best|warm|warmest)\s+)?regards"
+    r"|^(?:cheers|sincerely|yours\s+(?:sincerely|faithfully|truly)|best\s+wishes)[\s,.!]*$", re.I)
+
+
+@dataclass
+class Extraction:
+    supplier_id: str = None
+    message_type: str = None
+    po_ref: str = None
+    line_ref: str = None
+    promised_date: str = None
+    qty: int = None
+    confidence: dict = field(default_factory=dict)
+    evidence: dict = field(default_factory=dict)
+    reasons: list = field(default_factory=list)   # why a human is needed
+    needs_human: bool = False
+    documents: list = field(default_factory=list)  # typed attachments, observed only
+    refs: list = field(default_factory=list)       # every distinct ref the mail is about (gap #3)
+    party: str = "supplier"                        # who sent it: supplier | forwarder | own (gap #4)
+    forwarder_id: str = None
+    transit: dict = field(default_factory=dict)    # forwarder facts: etd, eta, pickup_date, booking_ref
+
+    def flag(self, reason):
+        self.needs_human = True
+        self.reasons.append(reason)
+
+    @property
+    def min_confidence(self):
+        return min(self.confidence.values()) if self.confidence else 0.0
+
+
+def _latest_message(text):
+    """Cut an Outlook-style reply chain down to the LATEST message only.
+
+    Outlook quotes previous messages as header blocks ("From: ... / Sent: ...")
+    or an "-----Original Message-----" divider — not as ">" prefixes. Refs and
+    dates below the first such divider belong to OLD messages and used to
+    false-flag "conflicting dates" / "multiple refs" on real threads.
+    """
+    lines = (text or "").splitlines()
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if re.match(r"^-+\s*Original Message\s*-+$", s, re.I):
+            return "\n".join(lines[:i])
+        if re.match(r"^From:\s*\S", s, re.I):
+            lookahead = [l.strip() for l in lines[i + 1:i + 5]]
+            if any(re.match(r"^(Sent|Date):\s*\S", l, re.I) for l in lookahead):
+                return "\n".join(lines[:i])
+    return text or ""
+
+
+def _strip_signature(text):
+    lines = (text or "").splitlines()
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if i > 0 and len(s) <= 40 and _SIGNOFF.match(s):
+            return "\n".join(lines[:i])
+    return text or ""
+
+
+def _all_text(email, docs=None):
+    """What the extractor may READ: the subject, the latest message without its
+    signature, and a supplier's order acknowledgement. Packing lists, invoices,
+    COCs and our own PO are typed documents (documents.py) — they are parsed
+    and cross-checked, never scanned for type, dates or refs like body text."""
+    parts = [("subject", email.get("subject", "")),
+             ("body", _strip_signature(_latest_message(email.get("body", ""))))]
+    for att, doc in zip(email.get("attachments", []), docs or []):
+        if doc["kind"] == documents.ORDER_ACK:
+            parts.append((f"attachment:{att.get('filename', '?')}", att.get("text", "")))
+    return parts
+
+
+def _unquoted(text):
+    """Drop reply-quoted lines so a cancellation quoting an old confirm scores as cancel."""
+    return "\n".join(l for l in (text or "").splitlines() if not l.lstrip().startswith(">"))
+
+
+def _sentences(parts):
+    for _, text in parts:
+        for chunk in re.split(r"(?<=[.!?])\s+|\n", _unquoted(text)):
+            if chunk.strip():
+                yield chunk
+
+
+def _check_multi_po(ex, parts, prof, docs):
+    """A mail about SEVERAL POs (gap #3) may draft for each of them — but only
+    when it says the SAME thing about every one. Each PO's own sentences are
+    typed separately:
+      - none of them carries its own statement -> the mail's statement covers
+        them all ("Orders A and B are ready", "PO# A / B" + "goods ready")
+      - some do and some don't ("A is ready. B will follow next week")
+        -> a human, never a guess that B is ready too
+      - they disagree ("A is ready. B is delayed to 1/9") -> a human
+    And when shipping documents name POs, every PO the mail mentions must be
+    covered by one, or it is an incidental mention, not part of the shipment."""
+    own = {}
+    for ref in ex.refs:
+        mine = [s for s in _sentences(parts)
+                if ref in {n for n, _ in documents.find_refs(s, prof)}]
+        own[ref] = _detect_type([("s", " ".join(mine))])[0] if mine else None
+    stated = {r: t for r, t in own.items() if t}
+    if stated and len(stated) < len(own):
+        silent = [r for r in own if not own[r]]
+        ex.flag(f"mail is about several POs but says nothing of its own about "
+                f"{', '.join(silent)} — needs a human")
+    elif len(set(stated.values())) > 1:
+        ex.flag("mail says different things about different POs: "
+                + ", ".join(f"{r}={t}" for r, t in stated.items()))
+    doc_pos = {r for d in docs if d["kind"] in documents.SHIPPING_DOCS
+               for r in d["fields"].get("po_refs", [])}
+    if doc_pos:
+        uncovered = [r for r in ex.refs if r.split("-")[0] not in doc_pos and r not in doc_pos]
+        if uncovered:
+            ex.flag(f"PO {', '.join(uncovered)} is mentioned but no attached document covers it")
+
+
+def _detect_type(parts):
+    # collapse whitespace so a hint phrase split across a wrapped line
+    # ("ready for\nshipping") still counts
+    joined = re.sub(r"\s+", " ", " ".join(_unquoted(t) for _, t in parts)).lower()
+    if any(re.search(h, joined) for h in CANCEL_HINTS):
+        return "cancellation", 0.9
+    scores = {t: sum(joined.count(h) for h in hints) for t, hints in TYPE_HINTS.items()}
+    best = max(scores, key=scores.get)
+    if scores[best] == 0:
+        return None, 0.3
+    total = sum(scores.values())
+    return best, round(0.5 + 0.5 * scores[best] / total, 2)
+
+
+def _to_date(y, m, d):
+    from datetime import date
+    try:
+        return date(y, m, d).isoformat()
+    except ValueError:
+        return None
+
+
+def _interpretations(tok):
+    """Every valid calendar reading of a token, tagged DMY / MDY / YMD."""
+    p = re.split(r"[/.\-]", tok)
+    if len(p) != 3:
+        return []
+    try:
+        a, b, c = (int(x) for x in p)
+    except ValueError:
+        return []
+    out = []
+    if len(p[0]) == 4:                      # year-first, unambiguous
+        iso = _to_date(a, b, c)
+        return [(iso, "YMD")] if iso else []
+    y = c if c > 99 else 2000 + c
+    for order, mo, d in (("DMY", b, a), ("MDY", a, b)):
+        iso = _to_date(y, mo, d)
+        if iso:
+            out.append((iso, order))
+    return out
+
+
+def parse_token(tok, fmt):
+    """Return (iso, ambiguous) preferring the supplier's format, else None."""
+    interps = _interpretations(tok)
+    if not interps:
+        return None
+    isos = {i[0] for i in interps}
+    pref = [i for i in interps if i[1] == fmt]
+    chosen = pref[0][0] if pref else interps[0][0]
+    return chosen, (len(isos) > 1)
+
+
+def extract(email):
+    # WHO sent it decides how it is read (gap #4) — before any content is
+    # matched, because a forwarder's mail and our own PO both NAME the supplier
+    role, info = profiles.detect_party(email.get("sender", ""))
+    if role == "own":
+        return _extract_own(email)
+    if role == "forwarder":
+        return _extract_forwarder(email, *info)
+    # supplier detection may look at everything (a name is a name wherever it
+    # appears); the FIELDS below come only from what _all_text lets through
+    seen = [email.get("sender", ""), email.get("subject", ""),
+            _latest_message(email.get("body", ""))]
+    seen += [a.get("text", "") for a in email.get("attachments", [])]
+    sid, prof = profiles.detect_supplier(" ".join(seen))
+    docs = [documents.parse(a, prof) for a in email.get("attachments", [])]
+    parts = _all_text(email, docs)
+    ex = Extraction(supplier_id=sid, documents=docs)
+    if not prof:
+        ex.confidence["supplier"] = 0.0
+        ex.flag("unknown supplier — no profile matched")
+        return ex
+    ex.confidence["supplier"] = 0.9
+
+    ex.message_type, ex.confidence["message_type"] = _detect_type(parts)
+    if ex.message_type is None:
+        ex.flag("no message_type could be inferred")
+
+    # --- refs (subject + latest body + an order acknowledgement) ---
+    # ref_normalize="numeric-core": "PO 7408251" / "Order 7408251" / "Po_7408251"
+    # and bare "7408251" are the SAME order — strip the prefix before dedup so
+    # two spellings in one email don't false-flag "multiple refs".
+    refs = []   # (norm, where, prefixed)
+    for where, text in parts:
+        for norm, prefixed in documents.find_refs(text, prof):
+            hit = next((x for x in refs if x[0] == norm), None)
+            if hit is None:
+                refs.append((norm, where, prefixed))
+            elif prefixed and not hit[2]:
+                refs[refs.index(hit)] = (norm, hit[1], True)
+    # PREFIXED evidence outranks bare digits: a real signature can carry a bare
+    # 7-digit postcode/phone fragment. If any ref was written with a PO/Order
+    # prefix, drop the bare-only candidates instead of flagging multiple refs.
+    # (An email with ONLY bare refs still works — nothing to outrank.)
+    if len({r[0] for r in refs}) > 1 and any(r[2] for r in refs):
+        refs = [r for r in refs if r[2]]
+
+    # shipping documents speak only through LABELLED refs ("Customer PO:
+    # 7408251"), and only as a cross-check or a fallback — never as a vote
+    doc_refs = []   # (norm, "attachment:<file> (<kind>)")
+    for d in docs:
+        if d["kind"] in documents.SHIPPING_DOCS:
+            for r in d["fields"].get("po_refs", []):
+                doc_refs.append((r, f"attachment:{d['filename']} ({d['kind']})"))
+    mail_refs = {r[0] for r in refs}
+    if mail_refs:
+        for r, where in doc_refs:
+            if r not in mail_refs:
+                ex.flag(f"{where.split(':', 1)[1]} references PO {r}, "
+                        f"which the mail does not mention")
+    elif doc_refs:
+        if len({r for r, _ in doc_refs}) > 1:
+            ex.flag("attachments reference several POs: "
+                    + ", ".join(sorted({r for r, _ in doc_refs})))
+        refs = [(doc_refs[0][0], doc_refs[0][1], True)]
+
+    if not refs:
+        ex.confidence["ref"] = 0.0
+        ex.flag("no PO ref found")
+    else:
+        ex.refs = [r[0] for r in refs]
+        if len(ex.refs) > 1:
+            _check_multi_po(ex, parts, prof, docs)
+        full, where, _ = refs[0]
+        ex.line_ref = full
+        ex.po_ref = full.split("-")[0]
+        ex.evidence["ref"] = where
+        # a ref only a document states is real but second-hand: just over the floor
+        ex.confidence["ref"] = (0.7 if where.startswith("attachment:") and not mail_refs
+                                else 0.9 if "-" in full else 0.75)
+
+    # --- dates (reconcile / flag the D-M vs M-D trap) ---
+    parsed = []
+    for where, text in parts:
+        for tok in re.findall(r"\d{1,4}[/.\-]\d{1,2}[/.\-]\d{2,4}", text or ""):
+            r = parse_token(tok, prof["date_format"])
+            if r:
+                parsed.append((r[0], where, tok, r[1]))
+    if parsed:
+        isos = {p[0] for p in parsed}
+        ex.promised_date = parsed[0][0]
+        ex.evidence["date"] = parsed[0][1]
+        if len(isos) > 1:
+            ex.confidence["date"] = 0.3
+            ex.flag(f"conflicting dates {sorted(isos)}")
+        elif any(p[3] for p in parsed):
+            ex.confidence["date"] = 0.4
+            ex.flag(f"ambiguous date format ({parsed[0][2]}) — could be D/M or M/D")
+        else:
+            ex.confidence["date"] = 0.9
+    else:
+        ex.confidence["date"] = 0.0
+
+    # --- qty (explicit cue only; never grab item-code / dimension digits) ---
+    # "<ref> of 56 <product>" is a common supplier phrasing ("Order 7408251 of 56
+    # Airless Spray Units is ready...") — the qty follows the ref, not a qty label.
+    alltext = " ".join(t for _, t in parts)
+    qm = (re.search(r"(?:qty|quantity|units?)\s*[:=]?\s*(\d{1,5})", alltext, re.I)
+          or re.search(r"(?:po|order)[\s_#:]*\d{4,}\s+of\s+(\d{1,5})\b", alltext, re.I)
+          or re.search(r"(\d{1,5})\s*(?:units|pcs|pieces|ea)\b", alltext, re.I))
+    if qm:
+        ex.qty = int(qm.group(1))
+        ex.confidence["qty"] = 0.7
+
+    return ex
+
+
+# ============================================================ other parties
+# gap #4: the forwarder writes booked / shipped / ETD / ETA; our own outgoing
+# mail is recognised as ours instead of an "unknown supplier".
+
+FWD_TYPE_HINTS = {
+    "booking_confirmation": ["booking confirm", "booking is confirmed", "has been booked",
+                             "have booked", "we booked", "is booked", "booked for collection",
+                             "collection booked", "pick up booked", "pickup booked",
+                             "collection arranged", "pick up arranged", "pickup arranged",
+                             "collection is scheduled", "collection scheduled",
+                             "pick up scheduled", "pickup scheduled"],
+    "shipment_notice": ["departed", "has sailed", "sailed", "on board", "loaded on",
+                        "has left", "now in transit", "shipped"],
+    "transit_update": ["revised eta", "eta revised", "new eta", "eta has changed",
+                       "eta changed", "updated eta", "eta update", "eta is now", "eta now",
+                       "delayed", "delay", "rolled"],
+    "quote": ["quote", "quotation", "our rates", "rate for"],
+}
+_FWD_LABELS = {
+    "etd": r"\bETD\b|estimated\s+(?:time\s+of\s+)?departure|departure\s+date|sailing\s+date",
+    "eta": r"\bETA\b|estimated\s+(?:time\s+of\s+)?arrival|arrival\s+date",
+    "pickup_date": r"\b(?:collection|pick\s?-?up)(?:\s+date)?(?:\s+(?:is\s+)?(?:booked|scheduled|arranged))?"
+                   r"(?:\s+(?:for|on))?",
+}
+_ANY_LABEL = re.compile("|".join(f"(?:{v})" for v in _FWD_LABELS.values()), re.I)
+_TBA = re.compile(r"^\s*[:#]?\s*(?:is\s+)?(?:tba|tbc|to\s+be\s+(?:advised|confirmed))\b", re.I)
+
+
+def _body_parts(email):
+    return [("subject", email.get("subject", "")),
+            ("body", _strip_signature(_latest_message(email.get("body", ""))))]
+
+
+def _read_any_date(tok, fmt):
+    """(iso, ambiguous) — numeric tokens per the party's convention (flagged if
+    two readings), month-name tokens unambiguous; None if unreadable."""
+    r = parse_token(tok, fmt)
+    if r:
+        return r
+    d = documents.read_date(tok)
+    return (d["iso"], False) if d["iso"] else None
+
+
+def _labelled_dates(ex, text, fmt):
+    """ETD / ETA / pickup: each read only from right after its own label, up to
+    the next label — a forwarder mail legitimately carries several dates, so
+    the supplier path's "two dates = conflict" rule does not apply here. Two
+    DIFFERENT values for the same label still do. "ETA revised from X to Y"
+    -> Y. "ETA TBA" -> nothing."""
+    for key, label in _FWD_LABELS.items():
+        found = set()
+        for m in re.finditer(label, text, re.I):
+            tail = text[m.end():m.end() + 80].split("\n")[0]
+            if _TBA.match(tail):
+                continue
+            nxt = _ANY_LABEL.search(tail)
+            if nxt and nxt.start() > 0:
+                tail = tail[:nxt.start()]
+            rev = re.search(rf"from\s+({documents.DATE_TOKEN})\s+to\s+({documents.DATE_TOKEN})", tail, re.I)
+            toks = [rev.group(2)] if rev else re.findall(documents.DATE_TOKEN, tail, re.I)[:1]
+            for tok in toks:
+                r = _read_any_date(tok, fmt)
+                if not r:
+                    continue
+                if r[1]:
+                    ex.flag(f"ambiguous {key} ({tok}) — could be D/M or M/D")
+                found.add(r[0])
+        if len(found) > 1:
+            ex.flag(f"conflicting {key} values {sorted(found)}")
+        elif found:
+            ex.transit[key] = found.pop()
+
+
+_BOOKING_REF = re.compile(
+    r"\b(?:booking|job|HBL|house\s+bill)\s*(?:no\.?|number|ref(?:erence)?\.?|#)?\s*[:#]?\s*"
+    r"([A-Z]{0,5}[-\s]?\d{4,}[A-Z0-9]*)", re.I)
+
+
+def _supplier_from_refs(text):
+    """No supplier named: whose LABELLED PO refs does the text carry?"""
+    hits = [(sid, documents.doc_po_refs(text, prof)) for sid, prof in profiles.PROFILES.items()]
+    hits = [(sid, refs) for sid, refs in hits if refs]
+    return hits[0][0] if len(hits) == 1 else None
+
+
+def _extract_forwarder(email, fid, fprof):
+    """The forwarder's statements are about a SHIPMENT: booked, departed, ETA
+    moved. Its mail is full of numbers that are not our POs (its job/booking
+    no., container, HBL — "AKL1234567" ends in 7 digits), so only LABELLED
+    refs count ("Your ref: PO 7408251"), and dates count only under a label."""
+    parts = _body_parts(email)
+    text = "\n".join(t for _, t in parts)
+    seen = text + " " + " ".join(a.get("text", "") for a in email.get("attachments", []))
+    sid, prof = profiles.detect_supplier(seen)
+    inferred = False
+    if not prof:
+        sid = _supplier_from_refs(text)
+        prof, inferred = profiles.get(sid), True
+    ex = Extraction(supplier_id=sid, party="forwarder", forwarder_id=fid)
+    ex.documents = [documents.parse(a, prof) for a in email.get("attachments", [])]
+    if not prof:
+        ex.confidence["supplier"] = 0.0
+        ex.flag(f"forwarder mail ({fprof['name']}) — can't tell whose PO it is")
+        return ex
+    ex.confidence["supplier"] = 0.75 if inferred else 0.9
+
+    joined = re.sub(r"\s+", " ", _unquoted(text)).lower()
+    if any(re.search(h, joined) for h in CANCEL_HINTS):
+        ex.message_type, ex.confidence["message_type"] = "cancellation", 0.9
+        ex.flag("forwarder mail mentions a cancellation — needs a human")
+    else:
+        scores = {t: sum(joined.count(h) for h in hs) for t, hs in FWD_TYPE_HINTS.items()}
+        best = max(scores, key=scores.get)
+        if scores[best] == 0:
+            ex.confidence["message_type"] = 0.3
+            ex.flag("forwarder mail: no booking / departure / ETA statement found")
+        else:
+            ex.message_type = best
+            ex.confidence["message_type"] = round(0.5 + 0.5 * scores[best] / sum(scores.values()), 2)
+
+    labelled = documents._PO_LABEL.sub("PO ", text)
+    for norm, prefixed in documents.find_refs(labelled, prof):
+        if prefixed and norm not in ex.refs:
+            ex.refs.append(norm)
+    if not ex.refs:
+        ex.confidence["ref"] = 0.0
+        ex.flag("forwarder mail names no PO of ours (only labelled refs count)")
+    else:
+        ex.line_ref, ex.po_ref = ex.refs[0], ex.refs[0].split("-")[0]
+        ex.evidence["ref"] = "subject/body (labelled)"
+        ex.confidence["ref"] = 0.75
+
+    _labelled_dates(ex, text, fprof.get("date_format", "DMY"))
+    b = _BOOKING_REF.search(text)
+    if b:
+        ex.transit["booking_ref"] = re.sub(r"\s+", "", b.group(1)).upper()
+    return ex
+
+
+_NEW_PO = re.compile(r"\bnew\s+(?:po|order)\b|\bpurchase\s+order\b|"
+                     r"please\s+(?:find|see)\s+(?:the\s+)?attached\s+(?:po|order)\b", re.I)
+
+
+def _extract_own(email):
+    """Our own outgoing mail. Nothing WE say is evidence of a supplier or
+    forwarder event — so it is never drafted. It is read only to say which
+    supplier and POs it is about, and whether it is a NEW PO (an outgoing PO
+    the tracker has never heard of is a data gap a human should close)."""
+    parts = _body_parts(email)
+    text = "\n".join(t for _, t in parts)
+    sid, prof = profiles.detect_supplier(email.get("to", ""))
+    if not prof:
+        seen = text + " " + " ".join(a.get("text", "") for a in email.get("attachments", []))
+        sid, prof = profiles.detect_supplier(seen)
+    ex = Extraction(supplier_id=sid, party="own")
+    ex.documents = [documents.parse(a, prof) for a in email.get("attachments", [])]
+    is_po = (bool(_NEW_PO.search(text))
+             or any(d["kind"] == documents.PURCHASE_ORDER for d in ex.documents))
+    ex.message_type = "outgoing_po" if is_po else "outgoing"
+    if prof:
+        labelled = documents._PO_LABEL.sub("PO ", text)
+        for norm, prefixed in documents.find_refs(labelled, prof):
+            if prefixed and norm not in ex.refs:
+                ex.refs.append(norm)
+        for d in ex.documents:
+            if d["kind"] == documents.PURCHASE_ORDER:
+                for r in d["fields"].get("po_refs", []):
+                    if r not in ex.refs:
+                        ex.refs.append(r)
+    if ex.refs:
+        ex.line_ref, ex.po_ref = ex.refs[0], ex.refs[0].split("-")[0]
+    return ex
+

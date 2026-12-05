@@ -1,0 +1,197 @@
+# Metis Writer — one ring, end to end
+
+The single **automated writer** the graveyard (Virtual Voyage v1–v5) never had.
+Not another ledger you feed by hand — a running pipe that turns a supplier
+email into a **human-approved, reversible, fully-provenanced** state write.
+
+```
+supplier email  →  extract  →  DRAFT line-event  →  human approves  →  committed write
+                                             ↘  (never auto-commits)
+```
+
+Plus **two silence detectors, chosen per supplier** (the profile's `wedge` key
+decides which ring even applies): the **confirm ring** — any open line past its
+supplier's confirm SLA with no acknowledgement is an exception — and the
+**booking ring** for EXW ready-for-collection suppliers — goods declared ready
+with no forwarder booking inside 48h is an exception. Kestrel Coatings
+(codename) is the EXW calibration reference: 7-digit refs in three spellings
+(`PO 7408251` / `Order 7408251` / bare) normalized to one, Outlook `From:/Sent:`
+reply chains sliced to the latest message, and `<ref> of 56 <product>` quantity
+phrasing caught.
+
+Pure Python standard library. No network. No dependencies. Runs tonight.
+
+## Why this shape
+
+Every prior tracker died of the same cause: **state that a human had to keep
+true by hand.** So this skeleton builds *only* the load-bearing 10% the sim
+faked away — a trusted writer — and defers the other five rings on purpose.
+
+Design laws (in `metis/store.py`):
+1. `delivery_lines` is **derived** — only `_recompute()` (replay of committed
+   events) ever mutates it.
+2. `propose()` writes a **draft** and nothing else. A draft has zero effect.
+3. `approve()` is the **only** draft→committed path, and records who + when.
+4. `undo()` reverses any committed event exactly (state is a pure function of
+   the committed log).
+5. **Deterministic**: replay is in `event_id` order, no wall-clock. You pass
+   `--now` so runs reproduce.
+
+## Run it
+
+```bash
+cd metis-writer
+python3 tests/test_writer.py          # 70 safety + calibration + mail-file + typed-document + multi-PO + party tests
+
+python3 -m metis.cli init                                   # seed 6 lines (3 suppliers)
+python3 -m metis.cli exceptions                             # silence = exception
+python3 -m metis.cli intake samples/sample_confirmation.eml # reads, does NOT write
+python3 -m metis.cli intake samples/mail_ready_kestrel.msg   # Outlook .msg / MIME .eml too
+python3 -m metis.cli drafts                                 # the pending draft
+python3 -m metis.cli show 1                                 # provenance
+python3 -m metis.cli approve 1 --by Gimbo                   # the one committed write
+python3 -m metis.cli exceptions                             # that clock stopped
+python3 -m metis.cli undo 1                                 # exact reversal
+python3 -m metis.cli log CAS-041873-1                       # audit trail
+```
+
+The bundled sample email carries the four traps that broke the simulator:
+data in an **attachment**, a header date `4/21/2026` (recognised as the US
+ordering) alongside a body/attachment `21/4/26` that agree on 21 Apr, the line
+ref `PO041873-1`, and no clean message_type (inferred). `sample_unmatched.eml`
+shows an unknown ref routed to a human instead of a silent bad write.
+
+**The human is the gate, not the confidence score.** After an adversarial
+red-team pass, `intake` refuses to propose — and routes to a human — whenever a
+date is genuinely ambiguous (`03/04/26`), two dates conflict, more than one PO
+ref appears, a message is a cancellation, the supplier is unknown, a specific
+line ref matches nothing, a bare PO covers several lines, or overall confidence
+is below the floor. It never silently drafts against a sibling line. Always read
+the provenance (`show <id>`) before approving.
+
+## Layout
+
+| File | Role |
+|---|---|
+| `metis/store.py` | **The trusted writer** — event-sourced SQLite; propose/approve/reject/undo + provenance |
+| `metis/extract.py` | The reader — email → fields, per-field confidence; survives the four traps |
+| `metis/profiles.py` | Supplier calibration **as data** (ref format, date convention, confirm SLA, Incoterm) |
+| `metis/timer.py` | The silence detector (`confirm T+SLA` = exception) |
+| `metis/intake.py` | Pipeline: extract → **draft** proposal (never commits) |
+| `metis/emailfmt.py` | Offline email loader — **swap for Outlook here** |
+| `metis/cli.py` | Runnable CLI |
+| `metis/documents.py` | Attachment typing + PL/INV/COC field parsing (observed only) |
+| `tests/test_writer.py` | Proves the safety properties |
+
+## What this deliberately does NOT do yet
+
+- **No mailbox.** `emailfmt.parse_file` reads sample files. Real use = replace
+  it with an Outlook reader (win32com "方案A" or a lighter IMAP/Graph "方案B").
+  The pipeline downstream is unchanged.
+- **No LLM.** Extraction is deterministic regex/keyword. `extract()` is a plug
+  point — drop an LLM extractor in behind the same interface; the writer neither
+  knows nor cares which produced the draft.
+- **One ring.** Only Confirm (+ its silence timer). Ship/receive/reconcile/close
+  are the north star, added *after* this ring earns its keep on real data.
+- **No accuracy claim.** Confidence scores are heuristic. A "95% correct on
+  N emails" number needs a labelled golden set (the trust stage).
+
+## Privacy
+
+All names are codenames (Cascade Drive Systems, Helix Anchoring). No real supplier,
+employer, person, or ERP code appears. Keep it that way: before wiring real
+data, keep the store private/local and never commit real tokens.
+
+
+## Mail-file intake (added 2026-12-04)
+
+`parse_file()` sniffs the content and reads three formats into the same dict:
+standard RFC 822 **.eml** (multipart, folded headers, quoted-printable/base64,
+HTML-only bodies), Outlook **.msg** (a small read-only OLE reader in
+`metis/mailreader.py`), and the original demo `---BODY---` format. A mail file
+also carries its sent `date`; `intake` without `--now` uses it.
+
+Attachments: text attachments are read; PDFs are read **only if** the
+optional `pdfplumber` is installed (otherwise filename only — nothing else
+needs it); xlsx and images keep their filename. A damaged .msg is refused,
+never half-read. Fixtures are codename-only and regenerate with
+`python3 tests/build_samples.py`.
+
+## Typed attachments (added 2026-12-04, gap #2)
+
+Raw attachment text poisoned extraction in format testing (expiry and due
+dates as "conflicting dates", item/vendor codes as extra PO refs, our own
+PO's T&C as a cancellation, an attached invoice turning a ready notice into
+an "invoice"). Now:
+
+- The extractor reads only the **subject**, the **latest message with its
+  signature cut at the sign-off**, and a supplier **order acknowledgement**.
+- `metis/documents.py` classifies every attachment (filename, else the
+  document's own title) as `packing_list` / `invoice` / `coc` /
+  `purchase_order` / `order_ack` / `other`, and parses the shipping documents
+  into labelled fields: PL lines (item, qty, UoM), lots + expiry, gross kg,
+  pallets; invoice no/date, due date, currency, total, net terms; COC lots,
+  expiry, manufacture date. A date with two readings stays raw (`iso=None`).
+- Those fields go into the draft's provenance as `documents` — **observed,
+  never written to state**, never a promised date. They are the input for the
+  receipt/invoice ring (gap #6).
+- A shipping document's **labelled** PO ref ("Customer PO: …") is a
+  cross-check: if it names a PO the mail does not, a human looks; if the mail
+  names none, it is a fallback at confidence 0.7. Bare 7-digit runs in a
+  document never count.
+- Cancel vocabulary is word-bounded ("avoid" is not "void").
+
+## Several POs, several lines (added 2026-12-04, gap #3)
+
+One mail may now propose **several drafts** — all or nothing: every target
+line is resolved first, and if any one can't be, the whole mail goes to a
+human and nothing is drafted.
+
+- **Several POs in one mail**: each PO's own sentences are typed separately.
+  The mail drafts for all of them only when it says the same thing about each
+  ("Orders 7409762 and 7410355 are ready", or POs in the subject + one
+  statement in the body). "A is ready. B will follow next week" or "A is ready.
+  B is delayed" -> a human. If shipping documents name POs, every PO the mail
+  mentions must be covered by one. A bare number that continues a prefixed
+  list ("PO# 7408251 / 7409762") counts as a ref.
+- **Multi-line PO named by number only** (profile `ref_level: "po"`, e.g.
+  KESTREL): which lines a ready/shipped notice covers comes from the packing
+  list's (else invoice's) **item rows**, matched to `delivery_lines.item_code`.
+  Rows take the PO of their own label or of the section header above them.
+  Lines not on the document are left alone and recorded as
+  `po_lines_not_in_document` (a partial shipment). Per-line observed qty + UoM
+  go in provenance (not state). No document -> a human. A confirmation or date
+  change of the PO applies to all its lines (`applies_to` in provenance).
+  Line-level suppliers (`ref_level: "line"`) keep the old rule: a bare PO with
+  several lines is ambiguous.
+- `delivery_lines.item_code` is new; an older database is migrated in place.
+  Re-run `init` to get the seeded 3-line PO `7410355`.
+
+## Who sent it: supplier, forwarder, or us (added 2026-12-04, gap #4)
+
+The **sender** now decides how a mail is read, before any content is matched
+(a forwarder's mail and our own PO both *name* the supplier, which used to
+make the first a "supplier" mail and the second an "unknown supplier").
+
+- **Our own mail** (`profiles.OWN`; codename `@buyer.example` in the repo —
+  add the real domain at run time with `METIS_OWN_DOMAINS=@yourdomain`, never
+  commit it): never drafted — nothing we say is evidence of a supplier or
+  forwarder event. Recognised as `outgoing_po` / `outgoing`, matched to a
+  supplier by its **To/Cc** (now read from .eml, .msg and the demo format).
+  An outgoing PO the tracker has never heard of goes to a human to add.
+- **Forwarder** (`profiles.FORWARDERS`, e.g. codename PELICAN): its own type
+  vocabulary — booking confirmed -> `booked`, departed/on board -> `shipped`,
+  revised ETA/delay -> new kind `transit_update`; a quote writes nothing (the
+  booking clock keeps running). Dates count only under their **label** (ETD,
+  ETA, collection/pick-up; "revised from X to Y" -> Y; "TBA" -> none), so
+  several dates are normal but two values for one label, or a D/M-vs-M/D
+  ETA, go to a human. Only **labelled** refs count ("Your ref: PO 7408251") —
+  its job/container numbers are not POs. The supplier comes from the text, or
+  failing that from whose labelled PO refs it carries.
+- A forwarder event lands only on lines **already in the shipping pipeline**
+  (booked <- ready/booked; shipped <- ready/booked/in transit; transit update
+  <- booked/in transit). None there -> a human ("record the supplier's ready
+  notice first"). Other lines of the PO are left alone and recorded.
+- `delivery_lines` gains derived `etd` / `eta` (older databases migrated in
+  place); `booked` may carry `pickup_date` / `booking_ref` in its payload.
+
