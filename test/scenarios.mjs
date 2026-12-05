@@ -110,7 +110,7 @@ function createPurchaseOrder({ vendorId, sku, qty, price, currency, planned }) {
 // ------------------------------------------------------------------ pipeline
 
 function processCustomerOrder(text, today) {
-  const x = erpExtractHospitalOrder(text);
+  const x = erpExtractCustomerOrder(text);
   const findings = [];
   const customer = findCustomer(text);
   if (!customer) {
@@ -278,7 +278,7 @@ const SKU_RE = /\b((?:BW|SX|HX)-[A-Z0-9]{2,5})\b/;
 const DATE_RE = /(\d{4}-\d{2}-\d{2})/;
 const money = (s) => Number(String(s).replace(/,/g, ''));
 
-function erpExtractHospitalOrder(text) {
+function erpExtractCustomerOrder(text) {
   const lines = [];
   for (const raw of text.split('\n')) {
     const sku = raw.match(SKU_RE);
@@ -289,7 +289,7 @@ function erpExtractHospitalOrder(text) {
     lines.push({ sku: sku[1], qty: qty ? money(qty[1]) : null, unit_price: price ? money(price[1]) : null, requested_date: date ? date[1] : null });
   }
   const headerDate = text.match(/(?:by|deliver(?:y)? by|required by|installation by)\s*(\d{4}-\d{2}-\d{2})/i);
-  return { channel: 'hospital_order', requested_date: headerDate ? headerDate[1] : (lines.find((l) => l.requested_date) || {}).requested_date || null, lines };
+  return { channel: 'customer_order', requested_date: headerDate ? headerDate[1] : (lines.find((l) => l.requested_date) || {}).requested_date || null, lines };
 }
 
 function erpExtractSupplierReply(text) {
@@ -407,7 +407,7 @@ ck('SC5 PO new date 2026-08-10', po43.promise_date === '2026-08-10', po43.promis
 ck('SC5 SO-10228 revised 2026-08-12', so10228.revised_date === '2026-08-12', so10228.revised_date);
 ck('SC5 delay + expedite activities', q.all("SELECT 1 FROM alerts WHERE action_type='customer_delay_notice'").length > 0 && q.all("SELECT 1 FROM alerts WHERE action_type='expedite_evaluation'").length > 0, '');
 
-// --- SC6: price variance + FEFO short-expiry (Wellington, extension sets 800) ---
+// --- SC6: price variance + FEFO short-expiry (Wellington, bonding primer 800) ---
 setSimDate('2026-06-18');
 const sc6 = processCustomerOrder(
   `From: supplies, Wellington Joinery Works\n\nWellington Joinery Works orders, deliver by 2026-06-25:\n- BW-PR25 Bonding primer 250mL, qty: 800 @ NZD 5.90`,

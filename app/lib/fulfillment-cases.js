@@ -1,4 +1,4 @@
-// Added synthetic logistics/warehouse documents. None are original screenshot evidence.
+// Synthetic logistics/warehouse documents, written for the demo.
 import seed from './aotea-data.js';
 const evt=(kind,day,po,sku,qty,shipment,suffix='')=>{
  const order=seed.PurchaseOrderHeadersV2.find(p=>p.PurchaseOrderNumber===po),line=order.Lines.findIndex(l=>l.ItemNumber===sku)+1;

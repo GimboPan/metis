@@ -1202,7 +1202,7 @@ class BusinessRules(unittest.TestCase):
         rq = res["extraction"].requested[0]
         self.assertEqual((rq["date"], rq["iso"]), ("19/10", None))
         self.assertIn("year not stated", rq["note"])
-        # with a real supplier date beside it, the supplier's date is the one drafted
+        # with the supplier's own date beside it, the supplier's date is the one drafted
         res = self._run("Order 7408251 confirmed, ready 21/09/2026. Your RDD-19/10/2026 noted.",
                         subject="RE: Order 7408251")
         d = self._drafts(res)
