@@ -133,6 +133,11 @@ def _run(store, email, now, source_name, msg_key):
 
     kind = KIND_FOR_TYPE.get(ex.message_type)
     if kind is None:
+        if ex.message_type == "invoice":
+            docs = ", ".join(f"{d['filename']} ({d['kind']})" for d in ex.documents) or "none attached"
+            return {**base, "unmatched": True,
+                    "reason": (f"invoice / shipping documents only — documents never change a delivery "
+                               f"date, so nothing is written (documents: {docs}) — a human files them")}
         return {**base, "unmatched": True,
                 "reason": f"'{ex.message_type}' has no automatic writer action — needs a human"}
 
@@ -146,6 +151,14 @@ def _run(store, email, now, source_name, msg_key):
         conf.pop("date", None)       # forwarder dates are labelled, checked in extract
     floor_conf = min(conf.values()) if conf else 0.0
     if floor_conf < CONFIDENCE_FLOOR:
+        if conf.get("date") == 0.0 and min(v for k, v in conf.items() if k != "date") >= CONFIDENCE_FLOOR:
+            why = ("it gives a lead time, not a date" if ex.lead_time_only else
+                   "it states no ship / ready / delivery date")
+            if ex.requested:
+                why += (f"; {ex.requested[0]['raw']} is our requested date quoted back, "
+                        f"not their promise")
+            return {**base, "unmatched": True,
+                    "reason": f"nothing to write for {kind.replace('_', ' ')}: {why} — needs a human"}
         return {**base, "unmatched": True,
                 "reason": f"confidence {floor_conf} below floor {CONFIDENCE_FLOOR} — needs a human"}
 
@@ -180,12 +193,17 @@ def _run(store, email, now, source_name, msg_key):
         # NOT written to state
         "documents": [d for d in ex.documents if d["kind"] != "other"],
         "confidence": ex.confidence,
+        # the buyer's requested dates the supplier quoted back: observed, never written
+        "buyer_requested_dates": ex.requested,
         # the floor actually applied (a ready notice's absent date excluded)
         "min_confidence": floor_conf,
     }
     if len(targets) > 1:
         provenance["batch"] = {"refs": ex.refs, "lines": [ln["line_id"] for ln, _ in targets]}
     for line, extra in targets:
+        dl = ex.deliveries.get(line["po_ref"]) or ex.deliveries.get(line["line_ref"])
+        if dl:
+            extra = {**extra, "delivery_refs": dl}       # the supplier's own batch numbers
         open_drafts = store.pending_drafts(line["line_id"])
         if open_drafts:
             # another message already has a draft waiting on this line: the

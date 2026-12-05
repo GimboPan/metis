@@ -1097,5 +1097,119 @@ class IdempotentIntake(unittest.TestCase):
         self.assertEqual({ln["status"] for ln in self.st.lines()}, {"open"})
 
 
+class BusinessRules(unittest.TestCase):
+    """Fix 2 (Codex acceptance, 2026-12), writer entry point: multi-PO mail with
+    each PO's own delivery numbers; ready is not shipped; documents never move
+    a date; an apology for a slow reply is not a delay; the buyer's RDD is not
+    the supplier's promise."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.st = seed.build(os.path.join(self.tmp, "t.db"))
+
+    def tearDown(self):
+        self.st.close()
+
+    def _run(self, body, subject="Kestrel delivery"):
+        return intake.run_intake(self.st, _kestrel(body, subject=subject), NOW)
+
+    def _drafts(self, res):
+        out = {}
+        for eid in res["proposals"]:
+            ev = self.st.event(eid)
+            out[ev["line_id"]] = (ev["kind"], json.loads(ev["payload"]),
+                                  json.loads(ev["provenance"]).get("delivery_refs"))
+        return out
+
+    # 80. two POs, three deliveries, spelled "PO  " / "PO#": both POs, each its own deliveries
+    def test_two_pos_three_deliveries_double_space_and_hash(self):
+        res = self._run("Delivery# 20511 for PO  7408251 is ready for collection.\n"
+                        "Delivery# 20512 and Delivery# 20513 for PO#7409762 are ready for collection.")
+        d = self._drafts(res)
+        self.assertEqual(d["KES-7408251"][2], ["20511"])
+        self.assertEqual(d["KES-7409762"][2], ["20512", "20513"])
+        self.assertEqual({v[0] for v in d.values()}, {"ready_for_collection"})
+
+    # 81. "PO:" / "Po_" in one sentence, deliveries in brackets after each PO
+    def test_two_pos_colon_underscore_one_sentence(self):
+        res = self._run("Goods for PO:7408251 (Delivery# 20511) and Po_7409762 "
+                        "(Delivery# 20512, 20513) are ready for collection.")
+        d = self._drafts(res)
+        self.assertEqual((d["KES-7408251"][2], d["KES-7409762"][2]), (["20511"], ["20512", "20513"]))
+
+    # 82. deliveries that can't be tied to one PO -> a human, nothing written
+    def test_ambiguous_delivery_assignment_goes_to_human(self):
+        for body in ("Deliveries 20511 and 20512 for PO 7408251 and PO 7409762 are ready for collection.",
+                     "Orders 7408251 and 7409762 are ready for collection. Delivery# 20514 also packed."):
+            res = self._run(body)
+            self.assertTrue(res["unmatched"], body)
+            self.assertIn("which delivery numbers belong to which PO", res["reason"])
+        self.assertEqual(self.st.events(), [])
+
+    # 83. ready vs shipped stay apart: "ready for dispatch" is ready, a mixed mail is a human
+    def test_ready_for_dispatch_is_not_shipped(self):
+        d = self._drafts(self._run("Order 7408251 is ready for dispatch.", subject="Order 7408251"))
+        self.assertEqual(d["KES-7408251"][0], "ready_for_collection")
+        res = self._run("Delivery# 20511 for PO 7408251 is ready for collection.\n"
+                        "Delivery# 20512 for PO 7409762 has shipped today.")
+        self.assertTrue(res["unmatched"])
+        self.assertIn("7408251=ready_notice, 7409762=shipment_notice", res["reason"])
+
+    # 84. commercial invoice + packing slip: no date change, whatever dates they carry
+    def test_invoice_and_packing_slip_never_change_a_date(self):
+        res = intake.run_intake(self.st, _with_atts(
+            "Please find attached the commercial invoice and packing slip for order 7408251.",
+            [("CI-88120.txt", "COMMERCIAL INVOICE No 88120\nPO 7408251\n"
+                              "Invoice date 20/08/2026  Due date 19/09/2026\nTotal USD 4,210.00"),
+             ("packing-slip-20511.txt", "PACKING SLIP Delivery 20511\nPO 7408251\n"
+                                        "Ship date 21/08/2026\n5511931 10 EA")]), NOW)
+        self.assertTrue(res["unmatched"])
+        self.assertEqual(res["extraction"].message_type, "invoice")
+        self.assertIn("documents never change a delivery date", res["reason"])
+        # with a shipping statement in the body the documents still don't move the date
+        res = intake.run_intake(self.st, _with_atts(
+            "Order 7408251 has shipped 20/08/2026. Packing slip attached.",
+            [("packing-slip-20511.txt", "PACKING SLIP\nPO 7408251\nDelivery date 30/09/2026")]), NOW)
+        self.assertEqual(res["extraction"].message_type, "shipment_notice")
+        self.assertEqual([e["kind"] for e in self.st.events()], ["shipped"])
+        self.assertNotIn("2026-09-30", self.st.events()[0]["payload"])     # the slip's date moved nothing
+
+    # 85. "apologies for the delay in replying" + a standard lead time: not a reschedule
+    def test_apology_and_lead_time_is_not_a_delay(self):
+        res = self._run("Apologies for the delay in replying.\n"
+                        "Order 7408251 is confirmed with our standard lead time of four weeks.",
+                        subject="RE: Order 7408251")
+        self.assertEqual(res["extraction"].message_type, "confirmation")
+        self.assertTrue(res["unmatched"])
+        self.assertIn("lead time, not a date", res["reason"])
+        d = self._drafts(self._run("Sorry for the late reply. Order 7408251 confirmed, standard lead "
+                                   "time 4 weeks, ready 21/09/2026.", subject="RE: Order 7408251"))
+        self.assertEqual(d["KES-7408251"][:2], ("confirmed", {"promised_date": "2026-09-21"}))
+
+    # 86. ...and a real delay is still a reschedule (the positive case)
+    def test_real_delay_is_a_reschedule(self):
+        d = self._drafts(self._run("Unfortunately order 7408251 is delayed due to a raw material "
+                                   "shortage. The new ready date is 21/09/2026.",
+                                   subject="RE: Order 7408251"))
+        self.assertEqual(d["KES-7408251"][:2], ("date_change", {"promised_date": "2026-09-21"}))
+
+    # 87. RDD-19/10 is OUR requested date: no promise, no item, year not invented
+    def test_rdd_is_buyers_requested_date(self):
+        res = self._run("Order 7408251 confirmed. Noted your RDD-19/10, we will do our best.",
+                        subject="RE: Order 7408251")
+        self.assertTrue(res["unmatched"])
+        self.assertIn("RDD-19/10 is our requested date", res["reason"])
+        rq = res["extraction"].requested[0]
+        self.assertEqual((rq["date"], rq["iso"]), ("19/10", None))
+        self.assertIn("year not stated", rq["note"])
+        # with a real supplier date beside it, the supplier's date is the one drafted
+        res = self._run("Order 7408251 confirmed, ready 21/09/2026. Your RDD-19/10/2026 noted.",
+                        subject="RE: Order 7408251")
+        d = self._drafts(res)
+        self.assertEqual(d["KES-7408251"][1], {"promised_date": "2026-09-21"})
+        prov = json.loads(self.st.event(res["proposals"][0])["provenance"])
+        self.assertEqual(prov["buyer_requested_dates"][0]["iso"], "2026-10-19")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -89,7 +89,7 @@ export function processSupplierMessage(x, options={}){
   const line=matches[0],base=evidence(line,x.document_id);
   if(planRows(line).length||line.qty_received||line.qty_delivered){proposeRemainder(x,po,line,entries,out);continue;}
   if(entries.some(e=>!Number.isSafeInteger(e.qty)||e.qty<=0)||entries.reduce((s,e)=>s+e.qty,0)!==line.qty_ordered){out.alerts.push(alert(x,po,line,`${po.id} 数量需核对`,'各批必须为正整数，合计必须等于原订购量。'));continue;}
-  if(entries.some(e=>e.ship_date&&!valid(e.ship_date)||e.arrival_date&&!valid(e.arrival_date)||e.ship_date&&e.arrival_date&&e.ship_date>e.arrival_date)){out.alerts.push(alert(x,po,line,'发货 / 到货日期矛盾','到货不能早于发货；无有效日期不写入。'));continue;}
+  if(entries.some(e=>e.ship_date&&!valid(e.ship_date)||e.arrival_date&&!valid(e.arrival_date)||e.ready_date&&!valid(e.ready_date)||e.ship_date&&e.arrival_date&&e.ship_date>e.arrival_date)){out.alerts.push(alert(x,po,line,'发货 / 到货日期矛盾','到货不能早于发货；无有效日期不写入。'));continue;}
   const priced=entries.filter(e=>e.unit_price!=null);
   if(priced.some(e=>!Number.isFinite(e.unit_price)||e.unit_price<=0||e.currency!==line.purch_currency)||new Set(priced.map(e=>e.unit_price)).size>1){out.alerts.push(alert(x,po,line,'价格或币种需核对','新旧币种须一致，单价须有效且同一订单行的单价一致。'));continue;}
   const change=priced.find(e=>money(e.unit_price)!==money(line.purch_price));
@@ -102,7 +102,7 @@ export function processSupplierMessage(x, options={}){
   }
   if(pendingPrice(line)&&!options.priceApproved){out.alerts.push(alert(x,po,line,'涨价待决，暂不确认','本次交期信息不绕过待审价格。'));continue;}
   if(entries.some(e=>!e.arrival_date)){
-   out.alerts.push(alert(x,po,line,`${po.id} 到货日期待补`,entries.map(e=>`${e.qty} 件：ETD ${e.ship_date||'未提供'}，ETA ${e.arrival_date||'未提供'}`).join('；')+'。发货日不会写成到货日。','acknowledge',{followup_kind:'missing_eta',entries}));continue;
+   out.alerts.push(alert(x,po,line,`${po.id} 到货日期待补`,entries.map(e=>`${e.qty} 件：${e.ready_date&&!e.ship_date?`备妥待提 ${e.ready_date}（尚未发运）`:`ETD ${e.ship_date||'未提供'}`}，ETA ${e.arrival_date||'未提供'}`).join('；')+'。发货日、备妥日都不会写成到货日。'+(x.lead_time_only?'只给了标准提前期，没有日期。':''),'acknowledge',{followup_kind:'missing_eta',entries}));continue;
   }
   if(entries.length>1){
    if(entries.some(e=>e.schedule_leg!=null)&&(entries.some(e=>!Number.isSafeInteger(e.schedule_leg)||e.schedule_leg<1)||new Set(entries.map(e=>e.schedule_leg)).size!==entries.length)){out.alerts.push(alert(x,po,line,'分批编号需核对','请给每个批次提供唯一正整数编号，或全部不填。'));continue;}

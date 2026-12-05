@@ -30,15 +30,38 @@ from . import documents, profiles
 # ready_notice is distinct from shipment_notice: EXW "ready for collection"
 # means nothing has moved yet — OUR side owes a booking, so it must not be
 # read as "shipped".
-TYPE_HINTS = {
+TYPE_HINTS = {          # regexes, counted on the lower-cased, neutralised text
     "confirmation": ["confirm", "acknowledg", "we can supply", "order accepted"],
     "ready_notice": ["ready for collection", "ready for shipping", "ready for pick",
                      "arrange pick up", "arrange pickup", "arrange collection"],
-    "shipment_notice": ["dispatch", "shipped", "shipment", "asn", "collected",
-                         "awb", "tracking"],
-    "reschedule": ["reschedul", "delay", "delayed", "revised", "new date", "push", "slip"],
+    "shipment_notice": ["dispatch", "shipped", "shipment", r"\basn\b", "collected",
+                         r"\bawb\b", "tracking"],
+    "reschedule": ["reschedul", "delay", "delayed", "revised", "new date",
+                   r"\bpush(?:ed|ing)?\s+(?:back|out)\b", r"\bslip(?:s|ped|ping|page)?\b"],
     "invoice": ["invoice", "amount due", "payable"],
 }
+# Phrases whose WORDS would otherwise vote for the wrong type (Codex
+# acceptance 2026-12): "packing slip" is a document, not a slip in the date;
+# "apologies for the delay in replying" is about the reply, not the goods;
+# "ready for dispatch" means ready, NOT dispatched; a standard lead time is
+# not a date. Each is replaced before scoring.
+_NEUTRAL = [
+    (r"packing\s+(?:slip|list)s?", " packdoc "),
+    (r"(?:(?:apolog\w*|sorry)\s+(?:for\s+)?(?:the\s+|my\s+|our\s+)?)?"
+     r"(?:delay(?:ed)?|late(?:ness)?)\s+(?:in\s+)?(?:repl\w*|respon\w*|getting\s+back|answer\w*|coming\s+back)",
+     " apology "),
+    (r"(?:sorry|apolog\w*)\s+for\s+the\s+(?:late|slow|delayed)\s+(?:reply|response|answer)", " apology "),
+    (r"ready\s+(?:for|to)\s+(?:dispatch|despatch|ship(?:ping)?)\b", " ready for collection "),
+    (r"packed\s+and\s+ready\b", " ready for collection "),
+]
+LEAD_TIME = re.compile(r"\b(?:standard|usual|normal|quoted|current)?\s*lead[\s-]*times?\b"
+                       r"|\b\d+\s*(?:-\s*\d+\s*)?(?:weeks?|wks?)\b|\b(?:two|three|four|five|six|eight)\s+weeks?\b", re.I)
+# the BUYER's requested delivery date, quoted back by the supplier: never a
+# supplier promise, and "RDD-19/10" is not an item code. The year is often
+# missing; then the date is kept raw, never completed by guessing.
+REQUESTED = re.compile(
+    r"\b(?:RDD|requested\s+(?:delivery\s+)?date|requested\s+by|your\s+required\s+date|required\s+by)"
+    r"\s*[-:#]?\s*(\d{1,2}[/.\-]\d{1,2}(?:[/.\-]\d{2,4})?)(?![/.\-]?\d)", re.I)
 # word-bounded: "avoid storage charges" is not a "void", and a cancellation
 # CLAUSE in our own PO's T&C no longer reaches here at all (see documents.py)
 CANCEL_HINTS = [r"\bcancel", r"\bwithdr[ae]w", r"\bdo not ship", r"\bdo not dispatch",
@@ -69,6 +92,9 @@ class Extraction:
     party: str = "supplier"                        # who sent it: supplier | forwarder | own (gap #4)
     forwarder_id: str = None
     transit: dict = field(default_factory=dict)    # forwarder facts: etd, eta, pickup_date, booking_ref
+    requested: list = field(default_factory=list)  # buyer's requested dates quoted back (RDD) — never a promise
+    deliveries: dict = field(default_factory=dict) # PO ref -> the supplier's delivery/batch numbers for it
+    lead_time_only: bool = False                   # "standard lead time four weeks", no date
 
     def flag(self, reason):
         self.needs_human = True
@@ -171,12 +197,118 @@ def _detect_type(parts):
     joined = re.sub(r"\s+", " ", " ".join(_unquoted(t) for _, t in parts)).lower()
     if any(re.search(h, joined) for h in CANCEL_HINTS):
         return "cancellation", 0.9
-    scores = {t: sum(joined.count(h) for h in hints) for t, hints in TYPE_HINTS.items()}
+    for pat, repl in _NEUTRAL:
+        joined = re.sub(pat, repl, joined)
+    scores = {t: sum(len(re.findall(h, joined)) for h in hints) for t, hints in TYPE_HINTS.items()}
     best = max(scores, key=scores.get)
     if scores[best] == 0:
         return None, 0.3
     total = sum(scores.values())
     return best, round(0.5 + 0.5 * scores[best] / total, 2)
+
+
+def _requested_dates(ex, where, text, prof):
+    """Record and blank out the buyer's requested dates ("RDD-19/10", "requested
+    by 20/08/2026"). With no year the ISO date stays None: the uncertainty is
+    kept, not resolved by guessing a year."""
+    def keep(m):
+        raw = m.group(1)
+        iso, note = None, "buyer's requested delivery date — not a supplier promise"
+        if len(re.split(r"[/.\-]", raw)) == 2:
+            note += "; year not stated, so no calendar date is assumed"
+        else:
+            r = parse_token(raw, prof["date_format"])
+            if r and not r[1]:
+                iso = r[0]
+            elif r:
+                note += "; D/M vs M/D ambiguous"
+        ex.requested.append({"raw": m.group(0).strip(), "date": raw, "iso": iso,
+                             "where": where, "note": note})
+        return " " * len(m.group(0))
+    return REQUESTED.sub(keep, text)
+
+
+# "Delivery# 20511", "Delivery No. 20512, 20513", "deliveries 20512 & 20513"
+_DELIVERY = re.compile(r"\bdeliver(?:y|ies)\s*(?:no\.?|number|ref\.?|#)?\s*[:#]?\s*(\d{4,8})\b", re.I)
+_DELIVERY_MORE = re.compile(r"\s*(?:,|and|&|\+|/)\s*(?:deliver(?:y|ies)\s*(?:no\.?|number|#)?\s*[:#]?\s*)?(\d{4,8})\b", re.I)
+
+
+def _deliveries(ex, parts, prof):
+    """Which of the supplier's delivery (batch) numbers belong to which PO.
+    Kept per PO for the reviewer. A sentence that names several POs is read by
+    position ("Delivery A for PO 1 and Delivery B for PO 2", "PO 1 (Delivery
+    A) and PO 2 (Delivery B, C)", "Delivery A / PO 1 + 2" = one delivery for
+    both); any other arrangement, or a delivery number tied to no PO while the
+    mail is about several, goes to a human."""
+    pos_of = {}
+    refs = set(ex.refs)
+    for s in _sentences(parts):
+        seq = []
+        for m in re.finditer(prof["ref_regex"], s, re.I):
+            hit = documents.find_refs(m.group(0), prof)
+            if hit and hit[0][0] in refs:
+                if not (seq and seq[-1] == ("P", hit[0][0])):
+                    seq.append(("P", hit[0][0]))
+        ds = []
+        for m in _DELIVERY.finditer(s):
+            ds.append((m.start(), m.group(1)))
+            end = m.end()
+            while True:
+                more = _DELIVERY_MORE.match(s, end)
+                if not more:
+                    break
+                ds.append((more.start(1), more.group(1)))
+                end = more.end()
+        ds = [(i, d) for i, d in ds if d not in refs]
+        if not ds:
+            continue
+        p_pos = [(m.start(), find[0][0]) for m in re.finditer(prof["ref_regex"], s, re.I)
+                 for find in [documents.find_refs(m.group(0), prof)] if find and find[0][0] in refs]
+        tokens = sorted([(i, "D", d) for i, d in ds] + [(i, "P", r) for i, r in p_pos])
+        runs = []
+        for _, kind, val in tokens:
+            if runs and runs[-1][0] == kind:
+                if val not in runs[-1][1]:
+                    runs[-1][1].append(val)
+            else:
+                runs.append((kind, [val]))
+        pairs = _pair_runs(runs, ex.refs)
+        if pairs is None:
+            if len(ex.refs) > 1:
+                ex.flag("can't tell which delivery numbers belong to which PO in "
+                        f"\"{s.strip()[:120]}\" — needs a human")
+            continue
+        for d, pos in pairs:
+            pos_of.setdefault(d, set()).update(pos)
+    for d, pos in pos_of.items():
+        for p in pos:
+            ex.deliveries.setdefault(p, [])
+            if d not in ex.deliveries[p]:
+                ex.deliveries[p].append(d)
+
+
+def _pair_runs(runs, all_refs):
+    """[(delivery, {PO,..})] from alternating runs of D(eliveries)/P(Os), or None."""
+    if all(k == "D" for k, _ in runs):
+        return [(d, {all_refs[0]}) for d in runs[0][1]] if len(all_refs) == 1 else None
+    if len(runs) == 2:
+        (k1, a), (k2, b) = runs
+        ds, ps = (a, b) if k1 == "D" else (b, a)
+        if len(ps) == 1 or len(ds) == 1:          # "D1, D2 for PO" / "D for PO 1 + 2"
+            return [(d, set(ps)) for d in ds]
+        return None
+    if len(runs) % 2:                             # an unpaired run at either end
+        return None
+    out = []
+    for i in range(0, len(runs), 2):
+        (k1, a), (k2, b) = runs[i], runs[i + 1]
+        if k1 == k2:
+            return None
+        ds, ps = (a, b) if k1 == "D" else (b, a)
+        if len(ps) != 1 and len(ds) != 1:
+            return None
+        out += [(d, set(ps)) for d in ds]
+    return out
 
 
 def _to_date(y, m, d):
@@ -299,9 +431,15 @@ def extract(email):
         ex.confidence["ref"] = (0.7 if where.startswith("attachment:") and not mail_refs
                                 else 0.9 if "-" in full else 0.75)
 
+    if ex.refs:
+        _deliveries(ex, parts, prof)
+
     # --- dates (reconcile / flag the D-M vs M-D trap) ---
     parsed = []
     for where, text in parts:
+        text = _requested_dates(ex, where, text or "", prof)
+        if LEAD_TIME.search(text):
+            ex.lead_time_only = True
         for tok in re.findall(r"\d{1,4}[/.\-]\d{1,2}[/.\-]\d{2,4}", text or ""):
             r = parse_token(tok, prof["date_format"])
             if r:
@@ -320,6 +458,7 @@ def extract(email):
             ex.confidence["date"] = 0.9
     else:
         ex.confidence["date"] = 0.0
+    ex.lead_time_only = ex.lead_time_only and not parsed
 
     # --- qty (explicit cue only; never grab item-code / dimension digits) ---
     # "<ref> of 56 <product>" is a common supplier phrasing ("Order 7408251 of 56

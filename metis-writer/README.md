@@ -235,3 +235,28 @@ in `intake_log`, in the same SQLite transaction as that message's drafts.
   `approve`, `reject` and `undo` are now single transactions too.
 - `python3 -m metis.cli inbox [--outcome human]` lists every message read:
   outcome, attempts, file, and for the ones a human must handle, the reason.
+
+## Business rules hardened (added 2026-12-06)
+
+The same four rules are enforced at both entry points (writer `intake`, and
+the dashboard's `Engine.intake` in `app/lib/ai.js`, a separate parser):
+
+- **Several POs, several deliveries.** `PO  7408251` (two spaces), `PO#`,
+  `PO:` and `Po_` are all POs. Each PO keeps the supplier's own delivery
+  numbers (`delivery_refs` in the draft's provenance), read by position:
+  "Delivery A for PO 1", "PO 1 (Delivery A, B)", or "Delivery A / PO 1 + 2"
+  (one delivery for both). Any other arrangement goes to a human. The writer
+  then drafts each PO; the dashboard, which works one PO per message, lists
+  both POs and their deliveries and writes nothing.
+- **Ready is not shipped.** "Ready for collection / dispatch / to ship" is a
+  ready notice, never a shipment. A mail saying one PO is ready and another
+  has shipped goes to a human.
+- **Documents never move a date.** A commercial invoice or packing slip
+  (attached, or pasted as rows) is evidence only. "Packing slip" no longer
+  votes for "slip" (reschedule), and "payment due" is not an arrival date.
+- **An apology is not a delay.** "Apologies for the delay in replying" and a
+  standard lead time ("four weeks") are not a reschedule, and a lead time is
+  not a date. A real delay ("delayed ... new ready date 21/09/2026") still is.
+- **RDD is ours.** "RDD-19/10" (or "requested by …") is the buyer's requested
+  date quoted back. It is not an item code, never a supplier promise, and with
+  no year it stays raw (`iso: null`). Kept as `buyer_requested_dates`.
