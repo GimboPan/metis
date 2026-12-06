@@ -27,7 +27,8 @@ const NEUTRAL = [[/packing\s+(?:slip|list)s?/gi,' packdoc '],
 const DELIVERY = /\bdeliver(?:y|ies)\s*(?:no\.?|number|ref\.?|#)?\s*[-:#]?\s*(?:DN[-\s]?)?(\d{4,8})\b((?:\s*(?:,|and|&|\+|\/)\s*(?:deliver(?:y|ies)\s*(?:no\.?|#)?\s*[-:#]?\s*)?(?:DN[-\s]?)?\d{4,8}\b)*)/gi;
 // A delivery marker followed by something numeric. If DELIVERY did not read it, a batch number
 // exists that we could not tie to anything: it is reported, never dropped.
-const DELIVERY_MARKS = /\bdeliver(?:y|ies)\s*(?:no\.?|number|ref\.?|#)?\s*[-:#]?\s*[A-Z]{0,4}[-\s/.]?\d/gi;
+// (an upper-case prefix like "DNX/" only; "delivery in 2 weeks" or a date is not one)
+const DELIVERY_MARKS = /\b[Dd]eliver(?:y|ies)\s*(?:[Nn][Oo]\.?|[Nn]umber|[Rr]ef\.?|#)?\s*[-:#]?\s*(?:[A-Z]{1,4}[-/.\s]?)?\d{4,}(?![\d/.\-]?\d)/g;
 // "under either PO A or PO B", "please verify which order": a batch offered to two POs is
 // unassigned, not shared.
 const EITHER = /\beither\b|\bverify\s+which\b|\bnot\s+sure\s+which\b|\bwhich\s+(?:PO|order)\b|\b(?:P\.?O\.?|order)\s*[-#:_]?\s*\d+\s+or\s+(?:P\.?O\.?|order|\d)/i;

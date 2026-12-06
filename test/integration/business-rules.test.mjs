@@ -33,11 +33,11 @@ test('deliveries that cannot be tied to one PO each are flagged for a human',asy
  assert(x.issues.some(i=>/cannot be tied to one PO each/.test(i)));
 });
 test('a single "Po_26045" is PO-26045 (it used to match nothing)',async()=>{
- const {x}=await intake('Subject: Order\nPo_26045 HX-IR41 qty 400 ETA Auckland 2026-06-30.');
+ const {x}=await intake('Subject: Order\nPo_26045 HX-IR41 qty 400 ETA Ember Quay 2026-06-30.');
  assert.equal(x.po_number,'PO-26045');assert.deepEqual(x.issues,[]);
 });
 test('ready for collection is kept apart from shipped: a ready date is never an ETD or an ETA',async()=>{
- const {r,x,changed}=await intake('Subject: PO-26047\nSX-FR20 qty 200 ready for collection 2026-06-19.\nSX-FR20 qty 150 shipped 2026-07-03, ETA Auckland 2026-07-08.');
+ const {r,x,changed}=await intake('Subject: PO-26047\nSX-FR20 qty 200 ready for collection 2026-06-19.\nSX-FR20 qty 150 shipped 2026-07-03, ETA Ember Quay 2026-07-08.');
  assert.deepEqual(x.lines.map(l=>[l.qty,l.ready_date,l.ship_date,l.arrival_date]),[[200,'2026-06-19',null,null],[150,null,'2026-07-03','2026-07-08']]);
  assert.match(r.alerts[0].detail,/200 件：备妥待提 2026-06-19（尚未发运），ETA 未提供/);
  assert.equal(changed,false);
@@ -50,7 +50,7 @@ test('commercial invoice and packing slip never change a delivery date (not even
  assert.deepEqual(x.documents.map(d=>d.kind),['commercial_invoice','packing_slip']);
  assert.match(x.issues.join(' '),/documents never change a delivery date/);
  assert.equal(r.autoCount,0);assert.equal(changed,false);
- const att=await intake('Subject: PO-26045\nHX-IR41 qty 400 ETA Auckland 2026-06-30.\n---ATTACHMENT: CI-88121.pdf---\nCOMMERCIAL INVOICE\nHX-IR41 qty 400 USD 24.00 payment due 2026-08-30\n');
+ const att=await intake('Subject: PO-26045\nHX-IR41 qty 400 ETA Ember Quay 2026-06-30.\n---ATTACHMENT: CI-88121.pdf---\nCOMMERCIAL INVOICE\nHX-IR41 qty 400 USD 24.00 payment due 2026-08-30\n');
  assert.deepEqual(att.x.lines.map(l=>l.arrival_date),['2026-06-30']);   // the mail's date, not the invoice's
  assert.equal(att.x.documents[0].name,'CI-88121.pdf');
 });
@@ -61,11 +61,11 @@ test('"apologies for the delay in replying" + a standard 4-week lead time is not
  assert.equal(changed,false);
 });
 test('a real delay still proposes a date change (positive case)',async()=>{
- const {r,x,changed}=await intake('Subject: PO-26043 schedule revision\nPO-26043 is delayed.\nBW-TD100 qty 2 revised ETA Auckland 2026-08-10 instead of 2026-07-15.');
+ const {r,x,changed}=await intake('Subject: PO-26043 schedule revision\nPO-26043 is delayed.\nBW-TD100 qty 2 revised ETA Ember Quay 2026-08-10 instead of 2026-07-15.');
  assert.equal(x.message_type,'date_change');assert.equal(r.alerts[0].action_type,'approve_supplier_arrival');assert.equal(changed,false);
 });
 test('RDD-19/10 is the buyer\'s requested date: not an item, not a promise, year kept unknown',async()=>{
- const {r,x}=await intake('Subject: RE: PO-26045\nPO-26045 confirmed. HX-IR41 qty 400 ETA Auckland 2026-06-30. Noted your RDD-19/10.');
+ const {r,x}=await intake('Subject: RE: PO-26045\nPO-26045 confirmed. HX-IR41 qty 400 ETA Ember Quay 2026-06-30. Noted your RDD-19/10.');
  assert(!x.lines.some(l=>/RDD/.test(l.ref)));assert.deepEqual(x.issues,[]);
  assert.equal(x.requested_dates[0].date,'19/10');assert.equal(x.requested_dates[0].iso,null);
  assert.match(x.requested_dates[0].note,/year not stated/);

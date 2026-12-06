@@ -15,10 +15,10 @@ const lines=()=>JSON.stringify(q.all('SELECT id,status,promise_date,qty_confirme
 
 // a fictional Outlook-style thread: the newest reply on top, then ~20k characters of older quoted mails
 // that mention another PO and older dates (which must NOT be read as evidence)
-function history(n){let h='';for(let i=0;h.length<n;i++)h+=`\nFrom: Orders Desk <orders@helix.example>\nSent: Monday, ${1+i%28} June 2026 09:${String(i%60).padStart(2,'0')}\nTo: Planning <planning@aotea.example>\nSubject: RE: PO-26045\n\nEarlier note ${i}: PO-26047 SX-FR20 qty 350 ETA Auckland 2026-05-${String(1+i%28).padStart(2,'0')}. `+'Background text about packaging and labels. '.repeat(8)+'\n';return h;}
+function history(n){let h='';for(let i=0;h.length<n;i++)h+=`\nFrom: Orders Desk <orders@helix.example>\nSent: Monday, ${1+i%28} June 2026 09:${String(i%60).padStart(2,'0')}\nTo: Planning <planning@aotea.example>\nSubject: RE: PO-26045\n\nEarlier note ${i}: PO-26047 SX-FR20 qty 350 ETA Ember Quay 2026-05-${String(1+i%28).padStart(2,'0')}. `+'Background text about packaging and labels. '.repeat(8)+'\n';return h;}
 
 test('long thread (>16,000 chars): the newest reply is processed, the unread history is reported, not silently dropped',async()=>{
- const text='Subject: RE: PO-26045\nPO-26045 confirmed: HX-IR41 qty 400 ETA Auckland 2026-06-30.\n'+history(20000);
+ const text='Subject: RE: PO-26045\nPO-26045 confirmed: HX-IR41 qty 400 ETA Ember Quay 2026-06-30.\n'+history(20000);
  assert(text.length>16000);
  const r=await Engine.intake(text);
  assert.equal(r.unprocessed,undefined);
@@ -28,7 +28,7 @@ test('long thread (>16,000 chars): the newest reply is processed, the unread his
 });
 test('a single message over 16,000 chars is logged as NOT processed, with reason, alert and manual route',async()=>{
  const before=lines();
- const text='Subject: PO-26045 full spec sheet\nPO-26045 HX-IR41 qty 400 ETA Auckland 2026-07-30.\n'+'Specification paragraph without any reply quoting. '.repeat(400);
+ const text='Subject: PO-26045 full spec sheet\nPO-26045 HX-IR41 qty 400 ETA Ember Quay 2026-07-30.\n'+'Specification paragraph without any reply quoting. '.repeat(400);
  assert(text.length>16000);
  const r=await Engine.intake(text);
  assert.equal(r.unprocessed,true);assert.equal(r.autoCount,0);
@@ -42,6 +42,6 @@ test('a single message over 16,000 chars is logged as NOT processed, with reason
  assert(q.get("SELECT * FROM inbox WHERE status='not_processed' AND subject LIKE ?",r.document_id+'%'));
  assert.equal((await Engine.intake(text)).duplicate,true);     // re-sending it does not double anything
  // the manual route works: paste only the reply that matters
- const part=await Engine.intake('Subject: PO-26045\nPO-26045 HX-IR41 qty 400 ETA Auckland 2026-07-30.');
+ const part=await Engine.intake('Subject: PO-26045\nPO-26045 HX-IR41 qty 400 ETA Ember Quay 2026-07-30.');
  assert.equal(part.extraction.po_number,'PO-26045');assert(part.alerts.some(a=>a.action_type==='approve_supplier_arrival'));
 });
