@@ -33,6 +33,7 @@ const DELIVERY_MARKS = /\b[Dd]eliver(?:y|ies)\s*(?:[Nn][Oo]\.?|[Nn]umber|[Rr]ef\
 // unassigned, not shared.
 const EITHER = /\beither\b(?=[^.\n]{0,40}?\b(?:P\.?O|order|purchase)(?![a-z]))|\bverify\s+which\b|\bnot\s+sure\s+which\b|\bwhich\s+(?:PO|order)\b|\b(?:P\.?O\.?|order)\s*[-#:_]?\s*\d+\s+or\s+(?:P\.?O\.?|order|\d)/i;
 const ISO = /\b\d{4}-\d{2}-\d{2}\b/g;
+const CONFIRM_ALL = /all (?:lines )?confirmed|confirmed as scheduled|all on schedule|confirm(?:ing)? all/i;
 const validDate = s => /^\d{4}-\d{2}-\d{2}$/.test(s) && Number.isFinite(Date.parse(s+'T00:00:00Z')) && new Date(s+'T00:00:00Z').toISOString().slice(0,10)===s;
 const number = s => Number(s.replace(/,/g,''));
 function dates(raw) {
@@ -45,7 +46,7 @@ function dates(raw) {
     const ctx=context.replace(READY_PHRASE,'ready');
     const roles=[...ctx.matchAll(/\b(ETA|arrival|arrive|arriving|delivery(?!\s*(?:no\.?|number|ref\.?|#)?\s*[-:#]?\s*(?:DN[-\s]?)?\d)|deliver|due|promise|ETD|ship|shipping|shipped|dispatch|dispatched|despatched|depart|departure|departed|sailed|sailing|ready|collection|collect|pick\s*up)\b/gi)];
     const word=roles.at(-1)?.[1].toLowerCase().replace(/\s+/g,' ');
-    const historical=/\b(instead of|was|originally|previously|old)\s*$/i.test(context);
+    const historical=/\b(instead of|was|originally|previously|old)\s*$/i.test(context)||/\b(?:previous|prior|old|original|earlier|former)\s+(?:ETA|ETD|date|delivery(?:\s+date)?|arrival(?:\s+date)?|ship(?:ping)?\s+date)\W*$/i.test(context);
     const role=historical?'previous':/^(etd|ship|shipping|shipped|dispatch|dispatched|despatched|depart|departure|departed|sailed|sailing)$/.test(word||'')?'ship':/^(ready|collection|collect|pick ?up)$/.test(word||'')?'ready':word?'arrival':'unknown';
     found.push({date:m[0],role,valid:validDate(m[0])});
   }
@@ -64,10 +65,13 @@ function price(raw) {
 // "Delivery 1 for PO A", "PO A (Delivery 1, 2)", "Delivery 1 / PO A + B" (one delivery, both POs).
 // Anything else, or a delivery with no PO while the mail names several, is ambiguous.
 function deliveriesByPo(rows,refs){
-  const byPo=Object.fromEntries(refs.map(r=>[r,[]]));let ambiguous=false;const unassigned=[],unread=[];
+  const byPo=Object.fromEntries(refs.map(r=>[r,[]]));let ambiguous=false;const unassigned=[],unread=[],foreign=[];
   for(const raw of rows){
     const read=[...raw.matchAll(DELIVERY)].length,marks=[...raw.matchAll(DELIVERY_MARKS)].length;
     if(marks>read){ambiguous=true;unread.push(raw.trim().slice(0,120));}
+    // "Delivery 83142 for PO#QZ-91" (an order we cannot read) or "… not for PO 26045": the batch
+    // belongs to no order we know — never to the readable one in the same row.
+    if(read&&(unreadPoMarks(raw).length||/\bnot\s+(?:for|to|under|against)\b/i.test(raw))){ambiguous=true;foreign.push(raw.trim().slice(0,120));continue;}
     const toks=[];
     for(const m of raw.matchAll(PO)){const id=poId(m).toUpperCase();if(toks.at(-1)?.[1]!=='P'||toks.at(-1)[2]!==id)toks.push([m.index,'P',id]);}
     for(const m of raw.matchAll(DELIVERY)){toks.push([m.index,'D',m[1]]);for(const n of (m[2]||'').matchAll(/\d{4,8}/g))toks.push([m.index+1,'D',n[0]]);}
@@ -81,7 +85,7 @@ function deliveriesByPo(rows,refs){
     if(!pairs){ambiguous=true;continue;}
     for(const [d,ps] of pairs)for(const p of ps){if(!byPo[p])byPo[p]=[];if(!byPo[p].includes(d))byPo[p].push(d);}
   }
-  return {byPo,ambiguous,unassigned,unread};
+  return {byPo,ambiguous,unassigned,unread,foreign};
 }
 // PO markers ("P.O.", "PO", "purchase order") that no PO reference was read from. A marker that
 // just introduces the next one ("Purchase Order PO-26045") is not counted.
@@ -116,36 +120,84 @@ export function splitThread(text){
   const latest=cut<0?t:rows.slice(0,cut).join('\n');
   return {latest,historyChars:cut<0?0:t.length-latest.length};
 }
-// ---- Auto-write whitelist (acceptance round 3) ----
-// Reading free text is never complete: every phrase rule invites the next phrasing. So the
-// reader may PROPOSE from any wording, but an order line is changed without a human only when
-// the newest message has exactly the shape below. Everything else becomes an approval item.
+// ---- Auto-write: a closed format, not free text (acceptance rounds 3–4) ----
+// Reading free text is never complete: every phrase rule invites the next phrasing. So an order
+// line changes without a human only when EVERY line of the newest message is one of these shapes
+// and nothing in it vetoes (below). Any other line, however harmless it looks, makes the change a
+// one-click approval instead.
 //   fact line : [PO-26045[:]] HX-IR41 qty 400 [confirmed] [unit price USD 26.40] [ETD 2026-06-14] ETA [Place] 2026-06-21
 //               (also "| qty 400 |" table cells and "confirmed for delivery [on] 2026-06-21")
 //   PO line   : "PO-26045", "PO-26045:", "Confirming PO-26045:", "PO-26045 all lines confirmed as scheduled."
-//   other line: words only — no digits — and none of the words in RISK.
+//   courtesy  : a greeting or sign-off from a fixed list; after the sign-off, a signature of
+//               capitalised words with no digits ("Fixture Supplier").
+//   header    : "Subject: …" (vetted with the body), "From:/To:/Cc:" with an address, "Sent:/Date:" with a date.
+// Keywords are matched case-insensitively; a place name after ETA must be one or two Capitalised
+// words that are not date words — "ETA after 2026-06-21" is not "ETA Ember Quay 2026-06-21".
+const ci = w => w.replace(/[a-z]/gi,c=>`[${c.toUpperCase()}${c.toLowerCase()}]`);
 const ISO_D = String.raw`\d{4}-\d{2}-\d{2}`;
-const ID = String.raw`PO-\d{4,7}(?:-\d+)?`;
-const CANON_FACT = new RegExp(String.raw`^(?:${ID}\s*:?\s+)?[A-Z]{2,6}-[A-Z0-9]{1,8}\s*\|?\s*qty\s*\|?\s*\d{1,7}(?:\s+confirmed)?`+
-  String.raw`(?:\s*[|,.]?\s*(?:unit\s+price\s+)?(?:USD|GBP|NZD|EUR)\s*[$£€]?\s*\d+(?:\.\d{1,4})?)?`+
+const ID = String.raw`${ci('po')}-\d{4,7}(?:-\d+)?`;
+const NOT_PLACE = String.raw`(?!(?:After|Before|Not|No|From|By|On|Around|About|Approx\w*|Until|Earliest|Latest|Between|Circa|Estimated|Expected|Was|Previous|Prior|Old|Revised|Tb[acd]|Pending)\b)`;
+const PLACE = String.raw`(?:\s+${NOT_PLACE}[A-Z][a-z]+(?:\s+${NOT_PLACE}[A-Z][a-z]+)?)?`;
+const CANON_FACT = new RegExp(String.raw`^(?:${ID}\s*:?\s+)?[A-Z]{2,6}-[A-Z0-9]{1,8}\s*\|?\s*${ci('qty')}\s*\|?\s*\d{1,7}(?:\s+${ci('confirmed')})?`+
+  String.raw`(?:\s*[|,.]?\s*(?:${ci('unit')}\s+${ci('price')}\s+)?(?:USD|GBP|NZD|EUR)\s*[$£€]?\s*\d+(?:\.\d{1,4})?)?`+
   String.raw`(?:\s*[|,.]?\s*ETD\s*:?\s*${ISO_D})?`+
-  String.raw`\s*[|,.]?\s*(?:ETA(?:\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)?\s*:?|for\s+delivery(?:\s+on)?)\s+${ISO_D}\s*\.?$`,'i');
+  String.raw`\s*[|,.]?\s*(?:ETA${PLACE}\s*:?|${ci('for')}\s+${ci('delivery')}(?:\s+${ci('on')})?)\s+${ISO_D}\s*\.?$`);
 const CANON_PO = new RegExp(String.raw`^(?:(?:we\s+)?confirm(?:ing)?\s+)?${ID}\s*:?(?:\s+(?:is\s+)?(?:confirmed|all\s+lines\s+confirmed(?:\s+as\s+scheduled)?|confirmed\s+as\s+scheduled))?\s*\.?$`,'i');
-// Words that change what a date or quantity means. A line of plain words carrying none of
-// these cannot alter the fact lines; one that carries any of them needs a human reader.
-const RISK = /\b(?:not|never|no|none|unknown|unable|cannot|can't|won't|isn't|aren't|wasn't|tb[acd]|pending|unconfirmed|to\s+be\s+(?:advised|confirmed|determined)|maybe|possibly|perhaps|approx\w*|estimated?|tentative\w*|ready|ship\w*|dispatch\w*|despatch\w*|load\w*|collect\w*|pick(?:ed|ing)?\s*up|rdd|request\w*|requir\w*|buyer\w*|previous\w*|prior|old|original\w*|earlier|withdr\w*|cancel\w*|void\w*|supersed\w*|replac\w*|revis\w*|amend\w*|updat\w*|chang\w*|correct\w*|delay\w*|late|later|slip\w*|resched\w*|postpon\w*|push\w*|either|instead|partial\w*|split|remain\w*|balance|back-?order\w*|short\w*|invoice\w*|payment|packing|pric(?:e|es|ing)|cost\w*|lead\s*times?|weeks?|months?|days?|eta|etd|hold|stop\w*|recall\w*|quality|problem\w*|error\w*|mistake\w*|wrong|except|unless|subject\s+to)\b/i;
+const GREETING = /^(?:hi|hello|dear\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?|dear\s+(?:sir|madam|team|all)|good\s+(?:morning|afternoon|day)|hi\s+[A-Z][a-z]+)\s*[,.!]?$/i;
+const SIGNOFF = /^(?:best(?:\s+regards)?|kind\s+regards|regards|warm\s+regards|many\s+thanks|thanks|thank\s+you|cheers|sincerely|yours\s+sincerely|yours\s+faithfully)\s*[,.!]?$/i;
+const THANKS = /^(?:thank\s+you|thanks)\s+for\s+your\s+(?:purchase\s+order|order|business)\s*[.!]?$/i;
+const HEADER_OK = /^(?:(?:from|to|cc):\s*.*@\S+|(?:sent|date):\s*(?:(?:mon|tue|wed|thu|fri|sat|sun)\w*,?\s+)?\d[\w\s,:+-]*)$/i;
 function autoWhitelist(latest){
-  const blocked=[];let risky=false,facts=0;
+  const blocked=[];let facts=0,signed=false;
   for(const raw of latest.split('\n')){
     const r=raw.trim();if(!r)continue;
-    const header=/^(subject|from|to|cc|sent|date):/i.test(r);
-    if(header){if(/^subject:/i.test(r)&&RISK.test(r)){blocked.push(r);risky=true;}continue;}
+    if(/^subject:/i.test(r))continue;               // read by veto() with the body
+    if(HEADER_OK.test(r))continue;
     if(CANON_FACT.test(r)){facts++;continue;}
-    if(CANON_PO.test(r))continue;
-    if(!/\d/.test(r)&&!RISK.test(r))continue;
-    blocked.push(r);if(RISK.test(r))risky=true;
+    if(CANON_PO.test(r)||GREETING.test(r)||THANKS.test(r)||!r.replace(COURTESY,'').replace(/[\s,.!;:-]/g,''))continue;
+    if(SIGNOFF.test(r)){signed=true;continue;}
+    if(signed&&/^(?:[A-Z][\w&'.-]*)(?:\s+[A-Z][\w&'.-]*){0,4}$/.test(r)&&!/\d/.test(r))continue;
+    blocked.push(r.slice(0,160));
   }
-  return {ok:!blocked.length,risky,blocked:blocked.map(b=>b.slice(0,160)),facts};
+  return {ok:!blocked.length,blocked,facts};
+}
+// ---- Wording that changes what a value means (acceptance round 4) ----
+// Nothing is written without a human any more; the question is only whether Metis may PROPOSE a
+// value. A sentence that carries a fact (a date, quantity, order, item, price, or words pointing at
+// them) and also asks, negates, withdraws, conditions, bounds, or calls a value provisional or old
+// gets a follow-up with no value. Courtesy lines are removed first ("if you have any questions…").
+const COURTESY = /\b(?:if\s+you\s+(?:have|need|require)\s+(?:any\s+)?(?:further\s+)?(?:questions?|queries|assistance|help|information|anything)[^.!?\n]*|please\s+(?:do\s+not|don't)\s+hesitate[^.!?\n]*|let\s+(?:me|us)\s+know\s+if\s+you\s+(?:have|need)[^.!?\n]*|(?:thank\s+you|thanks)\s+for\s+your\s+(?:order|purchase\s+order|business|patience)[^.!?\n]*|we\s+look\s+forward[^.!?\n]*)/gi;
+const FACT_WORD = /\d|\b(?:P\.?O|order|item|line|qty|quantity|units?|pcs|price|cost|date|dates|eta|etd|delivery|deliver\w*|arriv\w*|ship\w*|dispatch\w*|despatch\w*|ready|collect\w*|confirm\w*|schedule\w*|figures?|values?|above|below|these|this|it)\b/i;
+const VETO = [
+ [/\?/,'问句'],
+ [/^\s*(?:are|is|has|have|can|could|will|would|do|does|did|shall|should|may)\s/i,'问句'],
+ [/\b(?:whether|let\s+us\s+know\s+if|please\s+advise\s+if|enquir\w*|inquir\w*|query|queries)\b/i,'问句'],
+ [/\b(?:not|never|no\s+longer|unknown|unable|cannot|can't|won't|isn't|aren't|wasn't|weren't|don't|doesn't|didn't)\b/i,'否定'],
+ [/\b(?:withdr\w*|cancel\w*|disregard\w*|ignore|void\w*|supersed\w*|retract\w*|scrap\w*|correction|corrected|erratum)\b/i,'撤回或更正'],
+ [/\b(?:provisional\w*|tentative\w*|indicative|illustrat\w*|for\s+example|e\.g\.|example|sample|hypothetical\w*|placeholder|dummy)\b|\b(?:approx\w*|around|about|circa|roughly)\s*\d|~\s*\d/i,'暂定或示例值'],
+ [/\b(?:if|unless|provided\s+(?:that|we|you)|subject\s+to|upon|conditional\w*|depending|depends|only\s+(?:after|once|when)|once\s+(?:we|you|the|payment|deposit))\b/i,'条件'],
+ [/\b(?:after|before|earliest|latest|no\s+earlier\s+than|no\s+later\s+than|until|till|between|from|by|within)\s+(?:the\s+)?(?:\d|(?:mon|tues|wednes|thurs|fri|satur|sun)day|(?:this|next|end\s+of)\b|week|month|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|\b(?:at\s+the\s+)?(?:earliest|latest)\b/i,'日期范围而非确切日期'],
+ [/\b(?:tb[acd]|to\s+be\s+(?:advised|confirmed|determined)|pending|unconfirmed|awaiting)\b/i,'待定值'],
+ [/\b(?:previous\w*|prior|old|original\w*|earlier|former\w*)\b/i,'旧值'],
+];
+const ALWAYS_VETO = /\b(?:withdr\w*|cancel\w*|disregard\w*|supersed\w*|retract\w*|correction|corrected|erratum|illustrat\w*|hypothetical\w*|placeholder|dummy|provisional\w*|tentative\w*|indicative)\b/i;
+// Attachments are documents (invoice, packing list); only a note that corrects the mail matters here.
+const ATT_VETO = /\b(?:withdr\w*|cancel\w*|disregard\w*|supersed\w*|correction|corrected|amend\w*|revis\w*)\b/i;
+function sentences(text){return text.split('\n').filter(r=>!/^\s*(?:from|to|cc|sent|date):/i.test(r)||/^\s*date:\s*[a-z]/i.test(r)&&!/^\s*date:\s*(?:mon|tue|wed|thu|fri|sat|sun)/i.test(r)).flatMap(r=>r.replace(/^\s*subject:\s*/i,'').split(/(?<=[.!?;])\s+/)).map(t=>t.trim()).filter(Boolean);}
+export function veto(mailPart,attParts=[]){
+  for(const raw of sentences(mailPart)){
+    const t=raw.replace(COURTESY,' ');
+    // A withdrawal, correction or "illustration only" changes the facts around it, even in a
+    // sentence that names none of them ("Correction follows.", "Illustration only.").
+    if(ALWAYS_VETO.test(t))return {reason:/illustrat|example|sample|hypothetical|placeholder|dummy|provisional|tentative|indicative/i.test(t)?'暂定或示例值':'撤回或更正',sentence:raw.slice(0,200)};
+    if(!FACT_WORD.test(t))continue;
+    // "Arrival dates are not provided." says a value is ABSENT (the missing-ETA path handles it);
+    // it negates no value, so it does not veto — unless the sentence itself carries a date.
+    if(!/\d/.test(t)&&/\b(?:dates?|ETA|ETD|eta|etd)\b[^.]*\b(?:is|are)\s+not\s+(?:yet\s+)?(?:provided|available|known|given|stated)\b/i.test(t)&&!/\?/.test(t))continue;
+    for(const [re,reason] of VETO)if(re.test(t))return {reason,sentence:raw.slice(0,200)};
+  }
+  for(const a of attParts){const hit=sentences(a).find(t=>ATT_VETO.test(t));if(hit)return {reason:'附件中的撤回或更正',sentence:hit.slice(0,200)};}
+  return null;
 }
 // "PO-26045/A", "PO-26045-B": a suffix the reader cannot carry. "PO-26045 and 26047": a list.
 function poShapes(text){
@@ -176,23 +228,25 @@ export async function extract(text) {
   const unreadPo=unreadPoMarks(body);
   if(unreadPo.length)issues.push(`A PO reference could not be read ("${unreadPo[0]}…"); the message may be about ${refs.length?'more orders than '+refs.join(', '):'an order we cannot identify'} — a human must check; nothing was written.`);
   if(delivery.unassigned.length)issues.push(`Delivery ${delivery.unassigned.join(', ')} is offered to more than one PO (${refs.join(' or ')}) — unassigned until a human decides.`);
+  if(delivery.foreign.length)issues.push(`"${delivery.foreign[0]}" ties a delivery to an order Metis cannot read or rules one out — the delivery stays unassigned until a human decides; nothing was written.`);
   if(delivery.unread.length)issues.push(`A delivery number could not be read in "${delivery.unread[0]}" — a human must assign it.`);
-  if(delivery.ambiguous&&refs.length>1&&!delivery.unassigned.length&&!delivery.unread.length)issues.push('Delivery numbers cannot be tied to one PO each; a human must assign them.');
+  if(delivery.ambiguous&&refs.length>1&&!delivery.unassigned.length&&!delivery.unread.length&&!delivery.foreign.length)issues.push('Delivery numbers cannot be tied to one PO each; a human must assign them.');
   if(/\b(cancel(?:led|lation)?|(?:not|never)\s+(?:all\s+)?(?:lines?\s+)?confirmed|(?:cannot|can't|unable to|do not|don't)\s+confirm|unconfirmed|no confirmation)\b/i.test(body))issues.push('Cancellation or negation requires human review.');
   if(/\b\d{1,2}\/\d{1,2}\/\d{2,4}\b/.test(body))issues.push('Ambiguous date format; use an explicit YYYY-MM-DD date.');
   const docRows=body.split('\n').filter(r=>DOC_ROW.test(r)&&!/^\s*(subject|from|to|sent):/i.test(r));
   for(const r of docRows)documents.push({kind:DOC_KIND(r),name:null,text:r.trim()});
   const scheduleText=body.split('\n').filter(r=>!DOC_ROW.test(r)).join('\n');
-  const allRefs=[...new Set([...scheduleText.matchAll(REF)].map(m=>m[1]))];
+  const allRefs=[...new Set([...scheduleText.matchAll(REF)].filter(m=>!/(?:\bP\.?[ \t]?O\.?|\bpurchase[ \t]+order)[ \t]*(?:no\.?|number|nr\.?|ref\.?)?[ \t]*[-#:_]?[ \t]*$/i.test(scheduleText.slice(0,m.index))).map(m=>m[1]))];
   const lines=[];let current=null;
   for(const raw of body.split('\n')) {
     if(/^\s*(subject|from|to|sent):/i.test(raw))continue;
     if(DOC_ROW.test(raw))continue;              // invoice / packing slip rows: evidence only
-    const rowRefs=[...raw.matchAll(REF)].map(m=>m[1]).filter(r=>!r.startsWith('PO-')&&!r.startsWith('SH-'));
+    // "PO#QZ-91" is an order code we cannot read, not an item
+    const rowRefs=[...raw.matchAll(REF)].filter(m=>!/(?:\bP\.?[ \t]?O\.?|\bpurchase[ \t]+order)[ \t]*(?:no\.?|number|nr\.?|ref\.?)?[ \t]*[-#:_]?[ \t]*$/i.test(raw.slice(0,m.index))).map(m=>m[1]).filter(r=>!r.startsWith('PO-')&&!r.startsWith('SH-'));
     if(rowRefs.length>1){issues.push('Multiple item references on a single line need review.');continue;}
     if(rowRefs.length)current=rowRefs[0];
     const sku=current||(allRefs.length===1?allRefs[0]:null);
-    const qtyMatches=[...raw.matchAll(/\b(?:qty\s*:?\s*|quantity\s*:?\s*|x\s*|only\s+)(\d[\d,]*(?:\.\d+)?)|\b(\d[\d,]*(?:\.\d+)?)\s*units?\b/gi)];
+    const qtyMatches=[...raw.matchAll(/\b(?:qty\s*[:|]?\s*|quantity\s*[:|]?\s*|x\s*|only\s+)(\d[\d,]*(?:\.\d+)?)|\b(\d[\d,]*(?:\.\d+)?)\s*units?\b/gi)];
     if(qtyMatches.length>1){issues.push('Multiple quantities in one sentence need separate shipment lines.');continue;}
     const qty=qtyMatches[0]?number(qtyMatches[0][1]||qtyMatches[0][2]):null;
     const ds=dates(raw);const ps=price(raw);
@@ -213,12 +267,14 @@ export async function extract(text) {
     line.evidence.push(raw.trim());
   }
   if(/\b(?:price|pricing)\b/i.test(scheduleText)&&!lines.some(l=>l.unit_price!=null))issues.push('Price wording is present without an interpretable price.');
-  const confirmAll=/all (?:lines )?confirmed|confirmed as scheduled|all on schedule|confirm(?:ing)? all/i.test(body)&&!lines.length;
+  const confirmAll=CONFIRM_ALL.test(body)&&!lines.length;
   let typed=scheduleText;for(const [re,to] of NEUTRAL)typed=typed.replace(re,to);
   const readyOnly=lines.length&&lines.every(l=>l.ready_date&&!l.ship_date&&!l.arrival_date);
   const message_type=!lines.length&&!confirmAll&&documents.length?'documents':lines.some(l=>l.unit_price!=null)&&/price|价/i.test(typed)?'confirmation_with_price':/split|partial|remaining|balance/i.test(typed)?'split_confirmation':/\bdelay(?:ed|s)?\b|\bslip(?:s|ped|page)?\b|revised ETA|\breschedul/i.test(typed)?'date_change':readyOnly||/ready for collection|ready for pick ?up|packed and ready/i.test(typed)&&!lines.some(l=>l.ship_date)?'ready_notice':'confirmation';
   const data={schema_version:2,po_number:refs.length===1?refs[0]:null,po_refs:refs,deliveries:delivery.byPo,unassigned_deliveries:delivery.unassigned,confirm_all:confirmAll,message_type,lines,documents,requested_dates:requested,lead_time_only:!lines.some(l=>l.ship_date||l.arrival_date||l.ready_date)&&/\blead[\s-]*times?\b|\b\d+\s*weeks?\b|\b(?:two|three|four|five|six|eight)\s+weeks?\b/i.test(scheduleText),issues:[...new Set(issues)],source_text:body};
+  data.vetoed=veto(mailPart,attParts);
   data.whitelist=autoWhitelist(mailPart);
+  if(confirmAll)data.confirm_evidence=body.split('\n').find(r=>CONFIRM_ALL.test(r))?.trim()||null;
   data.quoted_history_chars=quoted.join('\n').length;
   if(!lines.length&&!confirmAll)data.issues.push(documents.length?`Documents only (${[...new Set(documents.map(d=>d.kind.replace('_',' ')))].join(', ')}): documents never change a delivery date; nothing was written.`:'No complete item lines were extracted.');
   return {data,engine:'offline-rules-v2'};

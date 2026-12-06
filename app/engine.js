@@ -83,10 +83,12 @@ export const Engine = {
     // Long threads: only the newest message is evidence. If it alone exceeds the limit, nothing is
     // read or guessed from a truncated part — the mail is logged as NOT processed, with the reason
     // and the manual route, so the buyer can see which mail is waiting and why.
-    const {latest,historyChars}=ai.splitThread(key);
-    if (latest.trim().length > MAX_MESSAGE) {const r=transaction(()=>recordUnprocessed(key,latest.trim().length,historyChars));persist();return r;}
+    // ">" lines inside the newest message are quoted history too: they do not count towards the limit.
+    const split=ai.splitThread(key),own=split.latest.split('\n').filter(r=>!/^\s*>/.test(r)).join('\n').trim();
+    const latest=own,historyChars=split.historyChars+(split.latest.trim().length-own.length);
+    if (latest.length > MAX_MESSAGE) {const r=transaction(()=>recordUnprocessed(key,latest.length,historyChars));persist();return r;}
     const {data,engine}=await ai.extract(key);
-    if (historyChars) data.notices=[...(data.notices||[]),`只读取最新一封（${latest.trim().length.toLocaleString('en')} 字符）；后面引用的往来记录 ${historyChars.toLocaleString('en')} 字符未读取，旧邮件不作为新证据。`];
+    if (historyChars) data.notices=[...(data.notices||[]),`只读取最新一封（${latest.length.toLocaleString('en')} 字符）；后面引用的往来记录 ${historyChars.toLocaleString('en')} 字符未读取，旧邮件不作为新证据。`];
     const output=transaction(()=>{
       return commitIntake(data,key,engine);
     });

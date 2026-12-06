@@ -1,5 +1,6 @@
-// Acceptance round 3 (2026-12): the auto-write whitelist. The reader may propose from any
-// wording, but an order line changes without a human only for the canonical shapes.
+// Acceptance rounds 3–4 (2026-12): an order line changes without a human only when every line of
+// the newest message is in the closed format; wording that changes what a value means (question,
+// negation, withdrawal, condition, range, provisional or old value) gets a follow-up with no value.
 // Run from project root: node --test test/integration/*.test.mjs
 import assert from 'node:assert/strict';
 import {before,beforeEach,test} from 'node:test';
@@ -28,15 +29,47 @@ test('canonical shapes still write without a human',async()=>{
 test('words that change what a date means: nothing written, no value proposed',async()=>{
  for(const text of ['PO-26045\nCurrent arrival is unknown.\n> HX-IR41 qty 400 ETA 2026-06-21.',
    'PO-26045\nHX-IR41 qty 400 not ready to ship. Previous ETA 2026-06-21 withdrawn.',
-   REF+" confirmed. Buyer's requested ETA (RDD) = 2026-06-21.",
-   REF+' is ready to be loaded and shipped on 2026-06-20, ETA 2026-06-30.',
-   REF+' is ready to ship on 2026-06-20, ETA 2026-06-30.',
-   REF+' confirmed. ETA 2026-06-21.\nOld ETA was later.']){
+   REF+' confirmed. ETA 2026-06-21.\nOld ETA was later.',
+   // acceptance round 3 counter-examples
+   REF+' confirmed. ETA after 2026-06-21.',REF+' confirmed. ETA not before 2026-06-21.',
+   'Illustration only. Please disregard the figures below.\n'+REF+' confirmed. ETA 2026-06-21.',
+   'PO-26045\nAre all lines confirmed as scheduled?','PO-26045\nAre all lines confirmed as scheduled',
+   REF+' confirmed. ETA 2026-06-21.\nDate: The date above is withdrawn.',
+   'PO-26045\nHX-IR41 qty 400 Previous ETA 2026-09-24 withdrawn.',
+   'PO-26045\nHX-IR41 qty 400 at unit price USD 30.00. This price is withdrawn. ETA 2026-06-21.',
+   'PO-26045\nHX-IR41 qty 400 confirmed. ETA 2026-06-21.\n---ATTACHMENT: correction-note.txt---\nThe schedule in the email is withdrawn. Current ETA TBC.',
+   'PO-26045\nHX-IR41 qty 400 confirmed ETA 2026-06-21.\nPlease treat these figures as provisional.',
+   REF+' confirmed. ETA 2026-06-21.\nCorrection follows.\n> HX-IR41 qty 400 ETA 2026-06-27.',
+   REF+' will be ready on 2026-06-20 only upon receipt of your deposit, ETA 2026-06-30.']){
   const {r,x,changed}=await intake(H+text);
   assert.equal(r.autoCount,0,text);assert.equal(changed,false,text);
   assert.deepEqual([...new Set(actions(r))],['acknowledge'],text);
-  assert(!x.lines.some(l=>l.ship_date),text);
+  assert(x.vetoed||x.issues.length,text);
+  for(const a of r.alerts){const p=JSON.parse(a.action_payload);assert.equal(p.arrival_date,undefined,text);assert.equal(p.new_price,undefined,text);}
  }
+});
+test('a ready notice with an ETA is an approval: the ready date is never the ship date',async()=>{
+ for(const text of [REF+' is ready to be loaded and shipped on 2026-06-20, ETA 2026-06-30.',REF+' is ready to ship on 2026-06-20, ETA 2026-06-30.']){
+  const {r,x,changed}=await intake(H+text);
+  assert.equal(changed,false,text);assert.deepEqual(actions(r),['approve_supplier_arrival'],text);
+  const p=JSON.parse(r.alerts[0].action_payload);assert.equal(p.arrival_date,'2026-06-30');assert.equal(p.ship_date,null);assert(!x.lines.some(l=>l.ship_date),text);
+ }
+});
+test('closed format, round 4: quoted history, neutral subjects and table cells still write; courtesy lines do not veto',async()=>{
+ for(const text of [REF+' confirmed. ETA 2026-06-21.\n'+'> Superseded packing notes from fixture archive.\n'.repeat(410),
+   'PO-26045\nHX-IR41 | qty | 400 | ETA 2026-06-21',
+   'Hello,\n\n'+REF+' confirmed. ETA 2026-06-21.\n\nIf you have any questions, please do not hesitate to contact us.\n\nBest regards,\nFixture Supplier']){
+  const {r,changed}=await intake(H+text);Engine.resetDemo();
+  assert.equal(r.autoCount,1,text.slice(0,80));assert.equal(changed,true);
+ }
+ const {r}=await intake('Subject: ETA confirmation for PO-26045\n'+REF+' confirmed. ETA 2026-06-21.');assert.equal(r.autoCount,1);
+ Engine.resetDemo();
+ const other=await intake(H+REF+' confirmed. ETA 2026-06-21.\nWe appreciate your business this season.');
+ assert.equal(other.r.autoCount,0);assert.deepEqual(actions(other.r),['approve_supplier_arrival']);
+});
+test('a delivery tied to an order we cannot read, or ruled out, is never given to the readable one',async()=>{
+ const {x}=await intake(H+'Delivery# 83142 for PO#QZ-91, not for PO#26045.\nDelivery# 83141 for PO#26047.');
+ assert.deepEqual(x.deliveries['PO-26045'],[]);assert(!Object.values(x.deliveries).flat().includes('83142'));
 });
 test('buyer dates are kept as buyer dates; a date is never a delivery number',async()=>{
  const rdd=await intake(H+REF+" confirmed. Buyer's requested ETA (RDD) = 2026-06-21.");

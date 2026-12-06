@@ -65,23 +65,21 @@ function proposeRemainder(x,po,line,entries,out){
  const impacts=updates.flatMap(e=>demandImpact(line,e.arrival_date).demands),impact={demands:impacts,detail:updates.map(e=>demandImpact(line,e.arrival_date).detail).filter(Boolean).join('；')};
  out.alerts.push(alert(x,po,line,`${po.id} 剩余批次改期待批准`,updates.map(e=>`${e.leg?'第 '+e.leg+' 批':'剩余'} ${e.qty} 件：ETA ${e.previous_eta} → ${e.arrival_date}`).join('；')+'。已到仓 / 已收货数量及其他批次保持原记录。'+impact.detail,'approve_remaining_arrival',{updates,schedule_id:updates.length===1?updates[0].schedule_id:null,plan_fingerprint:legs.length?planFingerprint(line):null,remainder_fingerprint:legs.length?null:remainingFingerprint(line),impact},!!impacts.length));
 }
-// The auto-write whitelist (ai.js autoWhitelist). Outside it nothing is written without a human:
-// a plain-format difference becomes a one-click approval; wording that may change what a date
-// means ("not", "previous", "ready", "RDD", …) becomes a follow-up with no proposed value.
-function offPattern(x){
- const w=x.whitelist;
- if(w&&w.ok)return null;
- const quoted=w?.blocked?.length?` 非标准句：「${w.blocked.slice(0,3).join('」「')}」。`:'';
- return {risky:!w||w.risky,detail:`回复不是 Metis 可自动写入的标准格式，未自动改动订单。${quoted}`};
-}
-function heldArrival(x,po,line,e,why,out){
- if(why.risky){out.alerts.push(alert(x,po,line,`${po.id} 回复需人工阅读`,why.detail+'句中有可能改变日期含义的词（否定、旧值、备妥、买方要求日等），Metis 不提出取值。','acknowledge',{followup_kind:'off_pattern'}));return;}
- out.alerts.push(alert(x,po,line,`${po.id} 到货日期待确认`,why.detail+`读到：${e.qty} 件，ETA ${e.arrival_date}${e.ship_date?'，ETD '+e.ship_date:''}。核对原文后批准。`,'approve_supplier_arrival',{...e,impact:demandImpact(line,e.arrival_date)}));
+// Acceptance round 4. A message whose wording may change what a value means (ai.js VETO: a
+// question, negation, withdrawal, condition, range, provisional or earlier value) gets a follow-up
+// with NO proposed value. A change is written without a human only when every line of the newest
+// message is in the closed format (ai.js autoWhitelist); anything else is a one-click approval
+// showing what was read and from which sentence.
+const closedFormat=x=>!!(x.whitelist?.ok&&!x.vetoed);
+function proposeArrival(x,po,line,e,title,out,critical=false,impact=demandImpact(line,e.arrival_date)){
+ const said=e.evidence?.length?` 原文：「${e.evidence.slice(0,2).join('」「')}」。`:'';
+ out.alerts.push(alert(x,po,line,title,`读到：${e.qty} 件，ETA ${e.arrival_date}${e.ship_date?'，ETD '+e.ship_date:''}${e.ready_date&&!e.ship_date?'，备妥待提 '+e.ready_date+'（尚未发运，不记为发运日）':''}。${said}${impact.detail||''}核对原文后批准；批准前订单不变。`,'approve_supplier_arrival',{qty:e.qty,arrival_date:e.arrival_date,ship_date:e.ship_date||null,ready_date:e.ready_date||null,impact},critical));
 }
 export function processSupplierMessage(x, options={}){
  const out={autoCount:0,alerts:[],notes:[]};
  const po=q.get('SELECT * FROM purchase_orders WHERE id=?',x.po_number);
  if(x.issues?.length||!po){out.alerts.push(alert(x,po,null,'邮件需要核对',(!po?'无法匹配订单。 ':'')+(x.issues||[]).join(' ')));return out;}
+ if(x.vetoed){out.alerts.push(alert(x,po,null,`${po.id} 回复需人工阅读`,`原文含${x.vetoed.reason}：「${x.vetoed.sentence}」。这类措辞可能改变日期、数量或价格的含义，Metis 不提出取值，订单未改动。`,'acknowledge',{followup_kind:'off_pattern'}));return out;}
  const open=q.all("SELECT * FROM po_lines WHERE po_id=? AND status IN ('ordered','confirmed')",po.id);
  if(x.confirm_all){
   // Explicit "as scheduled" means the original schedule, unless a price decision is pending.
@@ -89,9 +87,8 @@ export function processSupplierMessage(x, options={}){
    if(!valid(line.promise_date)){out.alerts.push(alert(x,po,line,'到货日期待补','订单没有可确认的日期。'));continue;}
    if(planRows(line).length){syncPlanSummary(line.id);out.notes.push('已有分批确认，保留每批日期及履约记录。');continue;}
    if(line.qty_received||line.qty_delivered){out.notes.push('已部分履约，完整确认不重写已有记录。');continue;}
-   const why=offPattern(x);
-   if(why){heldArrival(x,po,line,{qty:line.qty_ordered,arrival_date:line.promise_date,ship_date:null},why,out);continue;}
-   writeArrival(line,{qty:line.qty_ordered,arrival_date:line.promise_date,document_id:x.document_id},true);out.autoCount++;
+   if(closedFormat(x)){writeArrival(line,{qty:line.qty_ordered,arrival_date:line.promise_date,document_id:x.document_id},true);out.autoCount++;continue;}
+   proposeArrival(x,po,line,{qty:line.qty_ordered,arrival_date:line.promise_date,ship_date:null,evidence:x.confirm_evidence?[x.confirm_evidence]:[]},`${po.id} 整单按原计划确认待批准`,out);
   }return out;
  }
  const groups=new Map();
@@ -101,7 +98,7 @@ export function processSupplierMessage(x, options={}){
  for(const [sku,entries] of groups){
   const matches=open.filter(l=>l.sku===sku);
   if(matches.length!==1){out.alerts.push(alert(x,po,null,`${sku} 订单行不唯一`,'请提供明确订单行，未更新任何该物料订单行。'));continue;}
-  const line=matches[0],base=evidence(line,x.document_id);
+  const line=matches[0];
   if(planRows(line).length||line.qty_received||line.qty_delivered){proposeRemainder(x,po,line,entries,out);continue;}
   if(entries.some(e=>!Number.isSafeInteger(e.qty)||e.qty<=0)||entries.reduce((s,e)=>s+e.qty,0)!==line.qty_ordered){out.alerts.push(alert(x,po,line,`${po.id} 数量需核对`,'各批必须为正整数，合计必须等于原订购量。'));continue;}
   if(entries.some(e=>e.ship_date&&!valid(e.ship_date)||e.arrival_date&&!valid(e.arrival_date)||e.ready_date&&!valid(e.ready_date)||e.ship_date&&e.arrival_date&&e.ship_date>e.arrival_date)){out.alerts.push(alert(x,po,line,'发货 / 到货日期矛盾','到货不能早于发货；无有效日期不写入。'));continue;}
@@ -113,7 +110,7 @@ export function processSupplierMessage(x, options={}){
    const increase=line.purch_price>0?(change.unit_price/line.purch_price-1)*100:null;
    const threshold=Number(getSetting('price_review_pct',5));
    const delta=money((change.unit_price-line.purch_price)*line.qty_ordered);
-   out.alerts.push(alert(x,po,line,`${po.id} 价格变更待批准`,`${line.purch_currency} ${line.purch_price.toFixed(2)} → ${change.unit_price.toFixed(2)}；${increase==null?'无可比基价':increase.toFixed(1)+'%'}；订单金额变化 ${line.purch_currency} ${delta.toFixed(2)}。${increase>threshold?'超过 '+threshold+'% 升级门槛。':'本演示所有价格变更均需人工决定。'}批准前保留原价。`,'approve_supplier_price',{new_price:change.unit_price,currency:change.currency,delta,increase_pct:increase,entries,whitelist:x.whitelist||null},increase>threshold));continue;
+   out.alerts.push(alert(x,po,line,`${po.id} 价格变更待批准`,`${line.purch_currency} ${line.purch_price.toFixed(2)} → ${change.unit_price.toFixed(2)}；${increase==null?'无可比基价':increase.toFixed(1)+'%'}；订单金额变化 ${line.purch_currency} ${delta.toFixed(2)}。${increase>threshold?'超过 '+threshold+'% 升级门槛。':'本演示所有价格变更均需人工决定。'}批准前保留原价。`,'approve_supplier_price',{new_price:change.unit_price,currency:change.currency,delta,increase_pct:increase,entries,closed:closedFormat(x)},increase>threshold));continue;
   }
   if(pendingPrice(line)&&!options.priceApproved){out.alerts.push(alert(x,po,line,'涨价待决，暂不确认','本次交期信息不绕过待审价格。'));continue;}
   if(entries.some(e=>!e.arrival_date)){
@@ -125,9 +122,9 @@ export function processSupplierMessage(x, options={}){
    out.alerts.push(alert(x,po,line,`${po.id} 分批计划待批准`,entries.map(e=>`${e.qty} 件：ETD ${e.ship_date||'未提供'} → ETA ${e.arrival_date}`).join('；')+'。合计 '+line.qty_ordered+' 件，分别保存。','approve_delivery_schedule',{entries}));continue;
   }
   const e=entries[0],impact=demandImpact(line,e.arrival_date),slip=daysBetween(line.original_promise,e.arrival_date);
-  if(slip>3||impact.demands.length){out.alerts.push(alert(x,po,line,`${po.id} 交期变更需判断`,`ETA ${line.promise_date} → ${e.arrival_date}，变化 ${slip} 天。${impact.detail}`,'approve_supplier_arrival',{...e,impact},impact.demands.length>0));}
-  else if(offPattern(x))heldArrival(x,po,line,e,offPattern(x),out);
-  else{writeArrival(line,{...base,...e},true);out.autoCount++;audit('supplier rules','auto:arrival',`${x.document_id} ${po.id} ETA ${e.arrival_date}`);}
+  if(slip>3||impact.demands.length)proposeArrival(x,po,line,e,`${po.id} 交期变更需判断（ETA ${line.promise_date} → ${e.arrival_date}，变化 ${slip} 天）`,out,impact.demands.length>0,impact);
+  else if(closedFormat(x)){writeArrival(line,{...evidence(line,x.document_id),...e},true);out.autoCount++;audit('supplier rules','auto:arrival',`${x.document_id} ${po.id} ETA ${e.arrival_date}`);}
+  else proposeArrival(x,po,line,e,`${po.id} 到货日期待批准`,out,false,impact);
  }
  return out;
 }
@@ -152,7 +149,7 @@ export const supplierExecutors={
   q.run('UPDATE po_lines SET purch_price=? WHERE id=?',money(p.new_price),line.id);
   event(line.id,'price_approved',false,`${p.document_id}: ${p.currency} ${line.purch_price} → ${p.new_price}`);
   // Price approval is distinct from confirming an arrival; route any accompanying schedule again.
-  const next=processSupplierMessage({schema_version:2,document_id:p.document_id,po_number:line.po_id,issues:[],whitelist:p.whitelist||null,lines:p.entries.map(e=>({...e,unit_price:p.new_price}))}, {priceApproved:true});
+  const next=processSupplierMessage({schema_version:2,document_id:p.document_id,po_number:line.po_id,issues:[],whitelist:{ok:!!p.closed},lines:p.entries.map(e=>({...e,unit_price:p.new_price}))}, {priceApproved:true});
   return `${line.po_id} 采购价已批准为 ${p.currency} ${p.new_price.toFixed(2)}。交期独立处理。${next.alerts.length} 个后续事项。`;
  },
  approve_supplier_arrival(p){
