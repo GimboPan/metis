@@ -10,19 +10,27 @@ Strategy, in order:
    transport headers in Outlook .msg) when it looks like a real one
    (``local@domain``, no spaces). Key = ``mid:<id>``. The same mail saved as
    .eml and as .msg shares it, so the two exports deduplicate against each
-   other.
+   other. The domain part is compared case-insensitively (DNS names are);
+   the local part is kept exactly as written.
 
 2. **No reliable Message-ID** (drafts, some exports, the demo text format):
-   a content digest. Key = ``sha:<sha256>`` over sender address, sent date,
-   subject, body (whitespace-normalised) and every attachment's name + byte
-   digest. Consequences, stated plainly:
+   a content digest. Key = ``sha:<sha256>`` over sender address, the sending
+   moment (UTC, to the minute — two mails on one day are two mails), subject,
+   body (whitespace-normalised) and every attachment's name + byte digest.
+   Consequences, stated plainly:
      - a byte-identical resend with no Message-ID and no date is treated as the
        same message (nothing distinguishes it); the first result is returned
        and nothing is written twice;
      - the same mail exported as .eml AND .msg without a Message-ID may not
-       match, because the two exporters render the body differently. Each
-       export then produces its own drafts, which a reviewer sees side by side
-       (the second carries `pending_drafts_on_line`).
+       match, because the two exporters render the body differently. intake
+       then sees a mail with the same sender, subject and sending minute as
+       one already read, and hands it to a human to link instead of drafting
+       again ("near duplicate").
+
+A Message-ID that comes back with DIFFERENT business content (the facts the
+extractor read: type, refs, dates, batches) is a conflict, not a duplicate:
+it is recorded for a human and nothing is written. The same facts in a
+different rendering (.eml vs .msg) are the same message.
 
 Alongside the key we keep a ``content`` digest. If a Message-ID comes back
 with a different sender or subject, the ID was reused (it happens with some
@@ -40,7 +48,10 @@ def normalise_message_id(raw):
     if not raw:
         return None
     mid = str(raw).strip().strip("<>").strip()
-    return mid if _MID.match(mid) else None
+    if not _MID.match(mid):
+        return None
+    local, domain = mid.rsplit("@", 1)
+    return local + "@" + domain.lower()
 
 
 def sender_address(sender):
@@ -54,7 +65,7 @@ def _ws(s):
 
 def content_digest(email):
     h = hashlib.sha256()
-    for part in (sender_address(email.get("sender")), email.get("date") or "",
+    for part in (sender_address(email.get("sender")), email.get("sent") or email.get("date") or "",
                  _ws(email.get("subject")), _ws(email.get("body"))):
         h.update(part.encode("utf-8", "replace") + b"\x00")
     atts = sorted((a.get("filename") or "").lower() + ":" +

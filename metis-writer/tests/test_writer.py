@@ -1494,5 +1494,109 @@ class RoundTwoEvidenceRoles(unittest.TestCase):
         self.assertEqual(json.loads(t.st.event(res["proposals"][0])["payload"]), {"eta": "2026-11-09"})
         t.st.close()
 
+
+class RoundTwoIdentity(unittest.TestCase):
+    """Codex acceptance round 2: "is this the same message?" cases the key alone
+    answered wrongly. Each now either deduplicates or stops for a human — a
+    decided draft never comes back, a new fact is never swallowed."""
+
+    SENDER, SUBJECT = "dispatch@kestrel.example", "Fixture bulletin"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.st = seed.build(os.path.join(self.tmp, "t.db"))
+
+    def tearDown(self):
+        self.st.close()
+
+    def _eml(self, name, body, mid=None, date="Fri, 18 Sep 2026 10:00:00 +0000"):
+        from email.message import EmailMessage
+        from email.policy import SMTP
+        m = EmailMessage()
+        m["Subject"], m["From"], m["To"], m["Date"] = self.SUBJECT, self.SENDER, "planning@buyer.example", date
+        if mid:
+            m["Message-ID"] = mid
+        m.set_content(body)
+        path = os.path.join(self.tmp, name)
+        with open(path, "wb") as f:
+            f.write(m.as_bytes(policy=SMTP))
+        return path
+
+    def _msg(self, name, body, mid=None):
+        from datetime import datetime, timezone
+        sys.path.insert(0, HERE)
+        from cfb_writer import write_cfb, msg_tree
+        clock = datetime(2026, 9, 18, 10, tzinfo=timezone.utc)
+        ft = int((clock - datetime(1601, 1, 1, tzinfo=timezone.utc)).total_seconds() * 10**7)
+        path = os.path.join(self.tmp, name)
+        with open(path, "wb") as f:
+            f.write(write_cfb(msg_tree(self.SUBJECT, "Fixture Desk", self.SENDER, body, ft, [], message_id=mid)))
+        return path
+
+    def _read(self, path):
+        e = parse_file(path)
+        return intake.run_intake(self.st, e, e["date"], source_name=os.path.basename(path))
+
+    def _states(self):
+        return sorted(e["state"] for e in self.st.events())
+
+    # 103. same Message-ID, same sender and subject, but it now says "shipped": a conflict, not a duplicate
+    def test_reused_id_with_new_facts_is_held(self):
+        self._read(self._eml("a.eml", "PO 7408251 is ready for collection.", mid="<A@fixture.example>"))
+        res = self._read(self._eml("b.eml", "PO 7408251 shipped on 24/09/2026.", mid="<A@fixture.example>"))
+        self.assertTrue(res["unmatched"])
+        self.assertFalse(res["duplicate"])
+        self.assertIn("says something different now", res["reason"])
+        self.assertEqual(self._states(), ["draft"])
+        held = self.st.intake_records(outcome="human")
+        self.assertEqual(len(held), 1)
+        self.assertEqual(held[0]["last_source"], "b.eml")
+        self.assertIn("#conflict:", held[0]["msg_key"])
+        self._read(self._eml("b2.eml", "PO 7408251 shipped on 24/09/2026.", mid="<A@fixture.example>"))
+        self.assertEqual(self.st.intake_records(outcome="human")[0]["attempts"], 2)   # counted, not re-decided
+
+    # 104. no Message-ID, same text, sent the same day at 10:00 and 17:40: two messages
+    def test_no_id_same_day_different_time_is_new(self):
+        self._read(self._eml("am.eml", "PO 7408251 is ready for collection."))
+        res = self._read(self._eml("pm.eml", "PO 7408251 is ready for collection.",
+                                   date="Fri, 18 Sep 2026 17:40:00 +0000"))
+        self.assertFalse(res["duplicate"])
+        self.assertEqual(len(res["proposals"]), 1)
+        self.assertEqual(json.loads(self.st.event(res["proposals"][0])["provenance"])["pending_drafts_on_line"], [1])
+
+    # 105. Message-ID domain case is ignored; a left side differing only in case is asked about
+    def test_message_id_case(self):
+        first = self._read(self._eml("a.eml", "PO 7408251 is ready for collection.", mid="<Mix81@FIXTURE.EXAMPLE>"))
+        self.st.reject(first["proposals"][0], "fixture decision", NOW)
+        again = self._read(self._msg("a.msg", "PO 7408251 is ready for collection.", mid="Mix81@fixture.example"))
+        self.assertTrue(again["duplicate"])
+        self.assertEqual([e["state"] for e in again["events"]], ["rejected"])
+        case = self._read(self._msg("b.msg", "PO 7408251 is ready for collection.", mid="mix81@fixture.example"))
+        self.assertTrue(case["unmatched"])
+        self.assertIn("differing only in letter case", case["reason"])
+        self.assertEqual(self._states(), ["rejected"])
+
+    # 106. no Message-ID, .eml then a .msg rendered slightly differently, the first already rejected
+    def test_near_duplicate_after_decision_is_held(self):
+        first = self._read(self._eml("a.eml", "PO 7408251 is ready for collection."))
+        self.st.reject(first["proposals"][0], "fixture decision", NOW)
+        res = self._read(self._msg("a.msg", "PO 7408251 is ready for collection.\n[inline logo]"))
+        self.assertTrue(res["unmatched"])
+        self.assertIn("#1 rejected", res["reason"])
+        self.assertIn("same minute", res["reason"])
+        self.assertEqual(self._states(), ["rejected"])
+
+    # 107. a database written before message keys existed: replaying its mail never reopens a decision
+    def test_pre_upgrade_events_are_not_redrafted(self):
+        e = parse_file(os.path.join(SAMPLES, "mail_ready_kestrel.eml"))
+        legacy = self.st.propose("KES-7408251", "ready_for_collection", {"ready_date": e["date"]},
+                                 {"source": "mail_ready_kestrel.eml", "extractor": "regex-v0"}, e["date"])
+        self.st.reject(legacy, "fixture decision", e["date"])
+        res = intake.run_intake(self.st, e, e["date"], source_name="renamed.eml")
+        self.assertTrue(res["unmatched"])
+        self.assertIn("before this version recorded message keys", res["reason"])
+        self.assertIn(f"event #{legacy}", res["reason"])
+        self.assertEqual(self._states(), ["rejected"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

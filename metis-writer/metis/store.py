@@ -66,7 +66,8 @@ CREATE TABLE IF NOT EXISTS intake_log (
     event_ids    TEXT NOT NULL DEFAULT '[]',
     attempts     INTEGER NOT NULL DEFAULT 1,
     first_seen   TEXT NOT NULL,
-    last_seen    TEXT NOT NULL
+    last_seen    TEXT NOT NULL,
+    facts        TEXT                       -- the business facts read (round 2): a reused ID with other facts is a conflict
 );
 """
 
@@ -141,6 +142,9 @@ class Store:
             if col not in cols:
                 self.db.execute(f"ALTER TABLE delivery_lines ADD COLUMN {col} TEXT")
         self.db.executescript(SCHEMA)                  # adds intake_log to older DBs
+        ilog = {r["name"] for r in self.db.execute("PRAGMA table_info(intake_log)")}
+        if "facts" not in ilog:
+            self.db.execute("ALTER TABLE intake_log ADD COLUMN facts TEXT")
 
     def close(self):
         self.db.close()
@@ -324,17 +328,18 @@ class Store:
         if prev is None:
             self.db.execute(
                 "INSERT INTO intake_log(msg_key,key_kind,content_sha,sender,subject,sent_at,"
-                "first_source,last_source,outcome,reason,event_ids,attempts,first_seen,last_seen) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
+                "first_source,last_source,outcome,reason,event_ids,attempts,first_seen,last_seen,facts) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)",
                 (rec["msg_key"], rec["key_kind"], rec["content_sha"], rec.get("sender"),
                  rec.get("subject"), rec.get("sent_at"), rec.get("source"), rec.get("source"),
-                 rec["outcome"], rec.get("reason"), json.dumps(rec.get("event_ids") or []), now, now))
+                 rec["outcome"], rec.get("reason"), json.dumps(rec.get("event_ids") or []), now, now,
+                 rec.get("facts")))
         else:
             self.db.execute(
                 "UPDATE intake_log SET outcome=?, reason=?, event_ids=?, attempts=attempts+1, "
-                "last_source=?, last_seen=? WHERE msg_key=?",
+                "last_source=?, last_seen=?, facts=? WHERE msg_key=?",
                 (rec["outcome"], rec.get("reason"), json.dumps(rec.get("event_ids") or []),
-                 rec.get("source"), now, rec["msg_key"]))
+                 rec.get("source"), now, rec.get("facts"), rec["msg_key"]))
 
     def touch_intake(self, msg_key, source, now):
         """A duplicate reading: count it, change nothing else."""

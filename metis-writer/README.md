@@ -205,8 +205,9 @@ in `intake_log`, in the same SQLite transaction as that message's drafts.
 
 - **The key** (`metis/msgkey.py`): the Message-ID (`.eml` header; Outlook
   `.msg` PR_INTERNET_MESSAGE_ID or its transport headers) when it looks like
-  a real one, so a `.eml` and a `.msg` export of one mail match. Without a
-  reliable Message-ID: a SHA-256 over sender address, sent date, subject, body
+  a real one, so a `.eml` and a `.msg` export of one mail match (the domain
+  part compared case-insensitively). Without a reliable Message-ID: a SHA-256
+  over sender address, the sending moment (UTC, to the minute), subject, body
   (whitespace-normalised) and each attachment's name and byte digest. The file
   name and path are never part of it, so renaming, moving or a restart change
   nothing.
@@ -214,8 +215,9 @@ in `intake_log`, in the same SQLite transaction as that message's drafts.
   be told apart from the original, so it counts as the same message (nothing
   is written twice). A `.eml` and a `.msg` export of the same mail *without* a
   Message-ID may not match, because the exporters render the body differently.
-  Then each export drafts, and the second draft carries
-  `pending_drafts_on_line` so the reviewer sees both side by side.
+  The second export then has the same sender, subject and sending minute as a
+  mail already read, so it is held for a human to link ("near duplicate") —
+  it never drafts again, even after the first was approved or rejected.
 - **Already drafted or ignored:** reading it again returns the first result
   (same event ids with their *current* states) and writes nothing. An
   approved, rejected or undone draft stays that way; a re-read never reopens it.
@@ -226,8 +228,14 @@ in `intake_log`, in the same SQLite transaction as that message's drafts.
   processed normally. If a draft from an earlier mail is still waiting on the
   same line, the new draft says so in its provenance.
 - **A Message-ID reused** by a mail with a different sender or subject goes to
-  a human as a conflict. It is never silently merged, and never silently
-  treated as new.
+  a human as a conflict. So does the same Message-ID with *different business
+  facts* (it was "ready", now it says "shipped 24/09"): the conflict gets its
+  own ledger row (`inbox --outcome human` lists it) and nothing is written. The
+  same facts in another rendering (`.eml` vs `.msg`) are the same message.
+- **Upgrading an older database:** events written before message keys existed
+  carry none. A mail whose draft would repeat one of them on the same line
+  (same kind and payload, or read from the same file) is held for a human to
+  link, so a decision made before the upgrade never comes back as a new draft.
 - **Concurrency and crashes:** each import holds the database write lock
   (`BEGIN IMMEDIATE`) from the "seen it?" check to the last draft, so
   parallel imports serialise. A crash rolls back the drafts and the ledger

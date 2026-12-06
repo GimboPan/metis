@@ -66,6 +66,17 @@ def _iso(dt):
     return dt.date().isoformat() if dt else None
 
 
+def _sent(dt):
+    """The sending moment in UTC, to the minute: part of a message's identity
+    when it has no Message-ID (two mails on one day are not one mail). Minute
+    precision so the .eml header and the .msg submit time agree."""
+    if not dt:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+
+
 def _decode_text_part(part) -> str:
     try:
         return part.get_content()
@@ -139,9 +150,10 @@ def _is_inline_image(part) -> bool:
 def read_eml(data: bytes) -> dict:
     m = email.message_from_bytes(data, policy=policy.default)
     try:
-        date = _iso(parsedate_to_datetime(m["Date"])) if m["Date"] else None
+        dt = parsedate_to_datetime(m["Date"]) if m["Date"] else None
     except (TypeError, ValueError):
-        date = None
+        dt = None
+    date, sent = _iso(dt), _sent(dt)
 
     body = ""
     part = m.get_body(preferencelist=("plain", "html"))
@@ -167,6 +179,7 @@ def read_eml(data: bytes) -> dict:
             "sender": str(m["From"] or "").strip(),
             "to": ", ".join(str(m[h]).strip() for h in ("To", "Cc") if m[h]),
             "date": date,
+            "sent": sent,
             "message_id": str(m["Message-ID"] or "").strip() or None,
             "body": _nl(body),
             "attachments": attachments}
@@ -294,17 +307,18 @@ def read_msg(data: bytes) -> dict:
             h = h.decode("utf-8", "replace")
         body = html_to_text(h) if h else ""
 
-    date = None
+    dt = None
     headers = p.get("007D")
     if isinstance(headers, str):
         m = re.search(r"(?im)^Date:\s*(.+)$", headers)
         if m:
             try:
-                date = _iso(parsedate_to_datetime(m.group(1).strip()))
+                dt = parsedate_to_datetime(m.group(1).strip())
             except (TypeError, ValueError):
-                date = None
-    if date is None:   # PR_CLIENT_SUBMIT_TIME, then PR_MESSAGE_DELIVERY_TIME
-        date = _iso(_filetime(fixed, 32, {0x0039, 0x0E06}))
+                dt = None
+    if dt is None:   # PR_CLIENT_SUBMIT_TIME, then PR_MESSAGE_DELIVERY_TIME
+        dt = _filetime(fixed, 32, {0x0039, 0x0E06})
+    date, sent = _iso(dt), _sent(dt)
 
     name = p.get("0C1A", "") if isinstance(p.get("0C1A"), str) else ""
     addr = next((p[k] for k in ("5D01", "0C1F", "0065") if isinstance(p.get(k), str) and "@" in p[k]), "")
@@ -345,7 +359,7 @@ def read_msg(data: bytes) -> dict:
 
     subject = p.get("0037", "") if isinstance(p.get("0037"), str) else ""
     return {"subject": subject.strip(), "sender": sender.strip(),
-            "to": ", ".join(r for r in recips if r).strip(), "date": date,
+            "to": ", ".join(r for r in recips if r).strip(), "date": date, "sent": sent,
             "message_id": (message_id or "").strip() or None,
             "body": _nl(body), "attachments": attachments}
 
