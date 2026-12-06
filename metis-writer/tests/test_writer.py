@@ -1757,11 +1757,14 @@ class RoundThreeIdentity(unittest.TestCase):
         self.assertFalse(back.get("duplicate"))
         self.assertIn("7724189", back["reason"])
 
-    # 118. an export with a Message-ID of a mail first read without one: held, not drafted again
+    # 118. an export with a Message-ID of a mail first read without one: the same bytes, so the
+    # first reading's decision stands (round 4: answered as already read, never drafted again)
     def test_id_and_no_id_exports(self):
         first = self._read(self._eml("a.eml", self.READY))
         self.st.reject(first["proposals"][0], "fixture", NOW)
-        self.assertTrue(self._read(self._msg("a.msg", self.READY, mid="<X1@fixture.example>")).get("held"))
+        again = self._read(self._msg("a.msg", self.READY, mid="<X1@fixture.example>"))
+        self.assertTrue(again.get("held") or again["duplicate"])
+        self.assertFalse(again["proposals"] and not again["duplicate"])
         self.assertEqual(self._states(), ["rejected"])
 
     # 119. upgrades: an a9514df "shipped" payload, a ledger keyed by the date-era digest, a row with no facts
@@ -1800,6 +1803,141 @@ class RoundThreeIdentity(unittest.TestCase):
         self.st.reject(old, "fixture", NOW)
         res = self._read(self._eml("c.eml", "PO 7408251 confirmed for 28/09/2026.", mid="<N1@fixture.example>"))
         self.assertEqual(len(res["proposals"]), 1, res["reason"])
+
+
+class RoundFourWriter(unittest.TestCase):
+    """Codex acceptance round 4: questions, conditions, ranges, withdrawals and dates
+    with another purpose never become drafts; delay notices read every clause of a
+    line; one mail's bytes keep one decision across exports, holds and upgrades."""
+
+    setUp, tearDown = RoundTwoEvidenceRoles.setUp, RoundTwoEvidenceRoles.tearDown
+    _run, _drafts = RoundTwoEvidenceRoles._run, RoundTwoEvidenceRoles._drafts
+    _held = RoundThreeGate._held
+
+    # 121. a question, a condition, a range, a withdrawal, a date for something else: no draft
+    def test_not_a_statement(self):
+        for body, why in [
+                ("Can you confirm whether PO 7408251 has shipped on 24/09/2026?", "Can you"),
+                ("PO 7408251 would be ready for collection on 24/09/2026 only upon receipt of your deposit.", "upon"),
+                ("PO 7408251 confirmed. Our next progress review is on 24/09/2026.", "without saying"),
+                ("PO 7408251 confirmed for delivery on 24/09/2026. Please disregard that date.", "disregard"),
+                ("Please let us know if PO 7408251 is ready for collection on 24/09/2026.", "let us know if"),
+                ("PO 7408251 will be ready for collection only after 24/09/2026.", "only after"),
+                ("PO 7408251 confirmed. The date of your original order is 24/09/2026.", "original")]:
+            self._held(body, why)
+        self._held("Could you confirm whether PO 7408251 has been shipped?", "enquiry",
+                   subject="Dispatch enquiry for 24/09/2026")
+        # the plain statements still draft
+        d = self._drafts(self._run("PO 7408251 confirmed for delivery on 24/09/2026."))
+        self.assertEqual(d["KES-7408251"][:2], ("confirmed", {"promised_date": "2026-09-24"}))
+        d = self._drafts(self._run("PO 7408251 is ready for collection.\nIf you have any questions, "
+                                   "please let us know if you need anything else."))
+        self.assertEqual(d["KES-7408251"][0], "ready_for_collection")
+
+    # 122. an acknowledgement's own lines are checked; an invoice title far down wins
+    def test_attachment_lines(self):
+        pdf = lambda rows: [("confirmation-fixture.pdf", "\n".join(rows))]
+        self._held("PO 7408251 confirmed. See attached.", "not",
+                   atts=pdf(["ORDER CONFIRMATION", "Delivery date: 24/09/2026 (not confirmed).",
+                             "Final delivery date to follow."]))
+        self._held("PO 7408251 confirmed. See attached.", "its title says invoice",
+                   atts=pdf(["Fixture billing copy"] * 8 + ["COMMERCIAL INVOICE", "Settlement deadline: 28/11/2026."]))
+        # terms and conditions with no date do not hold an acknowledgement
+        d = self._drafts(self._run("PO 7408251 confirmed. See attached.",
+                                   atts=pdf(["ORDER CONFIRMATION", "Delivery date: 24/09/2026",
+                                             "If goods are not received in good order, notify us within 7 days."])))
+        self.assertEqual(d["KES-7408251"][:2], ("confirmed", {"promised_date": "2026-09-24"}))
+
+    # 123. delay notice: same-line and after-leg revisions, withdrawn ETA, changed port, partial cover
+    @unittest.skipUnless(PDF_OK, "pdfplumber not installed")
+    def test_schedule_round_four(self):
+        head = ["DELAY NOTICE", "Your ref: PO 7408251", "Port of discharge: Ember Quay"]
+        leg = "Leg 2 Cinder Reach -> Ember Quay ETD 23 Oct 2026 ETA 09 Nov 2026"
+        held = {"not known yet": ["Destination ETA: 02 Nov 2026. Revised destination ETA: TBC."],
+                "not known yet (line 4": [leg + "; revised destination ETA: TBC"],
+                "not known yet (line 4: \"Destination ETA: 09 Nov": ["Destination ETA: 09 Nov 2026 (withdrawn). Current estimate to follow."],
+                "more than one destination port": [leg, "Discharge port is now Cinder Reach.", "ETA Cinder Reach: 17 Nov 2026"]}
+        taken = {"2026-11-09": ["Destination ETA: 02 Nov 2026, revised destination ETA: 09 Nov 2026"],
+                 "2026-11-17": [leg + "; revised destination ETA: 17 Nov 2026"]}
+        for why, rows in list(held.items()) + list(taken.items()):
+            t = LongMailAndEvidence(methodName="runTest")
+            t.tmp, t.st = self.tmp, seed.build(":memory:")
+            t._booked()
+            res = t._fwd_mail(head + rows)
+            if why in held:
+                self.assertTrue(res["unmatched"], why)
+                self.assertIn(why, res["reason"])
+            else:
+                self.assertEqual(json.loads(t.st.event(res["proposals"][0])["payload"]), {"eta": why}, rows)
+            t.st.close()
+
+
+class RoundFourIdentity(unittest.TestCase):
+    """Codex acceptance round 4: a held, released or decided mail keeps its answer when
+    the same bytes come back under another key; upgrades turn old identity questions
+    into holds and find Message-IDs written with another domain case."""
+
+    SENDER, SUBJECT = RoundTwoIdentity.SENDER, RoundTwoIdentity.SUBJECT
+    setUp, tearDown = RoundTwoIdentity.setUp, RoundTwoIdentity.tearDown
+    _eml, _msg, _read, _states = RoundTwoIdentity._eml, RoundTwoIdentity._msg, RoundTwoIdentity._read, RoundTwoIdentity._states
+    READY = "PO 7408251 is ready for collection."
+
+    def _reuse_pair(self):
+        self._read(self._eml("a.eml", self.READY, mid="<R4@fixture.example>"))
+        self.SUBJECT = "Sailing fixture"
+        b = self._eml("b.eml", "PO 7408251 shipped on 24/09/2026.", mid="<R4@fixture.example>")
+        b_no_id = self._eml("b-no-id.eml", "PO 7408251 shipped on 24/09/2026.")
+        held = self._read(b)
+        self.assertTrue(held.get("held"))
+        return b, b_no_id, held["intake"]["msg_key"]
+
+    def _release(self, key, as_):
+        with self.st.transaction():
+            self.assertEqual(self.st.release_intake(
+                key, "human" if as_ == "new" else "ignored",
+                ("released by a human as a new message: t" if as_ == "new" else
+                 "linked by a human to the mail already read: t"), NOW), 1)
+
+    # 124. the ID-less copy of a held / released mail follows that mail
+    def test_copy_follows_the_decision(self):
+        b, b_no_id, key = self._reuse_pair()
+        self.assertTrue(self._read(b_no_id).get("held"))                 # still held
+        self._release(key, "same")
+        self.assertTrue(self._read(b_no_id)["duplicate"])
+        self.assertEqual(self._states(), ["draft"])
+
+    def test_copy_after_release_as_new(self):
+        b, b_no_id, key = self._reuse_pair()
+        self._release(key, "new")
+        new = self._read(b)
+        self.assertEqual(len(new["proposals"]), 1)
+        self.st.reject(new["proposals"][0], "fixture", NOW)
+        again = self._read(b_no_id)
+        self.assertTrue(again["duplicate"])
+        self.assertIn("rejected", again["reason"])
+        self.assertEqual(sorted(self._states()), ["draft", "rejected"])
+
+    # 125. upgrades: an old identity question stays a question; a domain written in capitals
+    def test_upgrade_identity_rows(self):
+        e = parse_file(self._eml("x.eml", self.READY))
+        key, _, digest = msgkey.key_for(e)
+        with self.st.transaction():
+            self.st.save_intake({"msg_key": key, "key_kind": "content", "content_sha": digest, "outcome": "human",
+                                 "reason": "no Message-ID, and a mail from the same sender with the same subject, "
+                                           "sent the same minute, was already read", "event_ids": [],
+                                 "source": "x.eml"}, NOW)
+        self.assertTrue(self._read(self._eml("x.eml", self.READY)).get("held"))
+        first = self.st.propose("KES-7409762", "ready_for_collection", {"ready_date": "2026-09-18"},
+                                {"source": "o.eml", "message_key": "mid:Up7@FIXTURE.EXAMPLE"}, NOW)
+        self.st.reject(first, "fixture", NOW)
+        o = parse_file(self._eml("o.eml", "PO 7409762 is ready for collection.", mid="<Up7@FIXTURE.EXAMPLE>"))
+        with self.st.transaction():
+            self.st.save_intake({"msg_key": "mid:Up7@FIXTURE.EXAMPLE", "key_kind": "message-id",
+                                 "content_sha": msgkey.content_digest(o), "sender": self.SENDER,
+                                 "subject": self.SUBJECT, "outcome": "drafted", "event_ids": [first],
+                                 "source": "o.eml"}, NOW)
+        res = self._read(self._msg("o.msg", "PO 7409762 is ready for collection.", mid="Up7@fixture.example"))
+        self.assertFalse(res["proposals"] and not res["duplicate"], res["reason"])
 
 
 if __name__ == "__main__":

@@ -157,8 +157,11 @@ def _all_text(email, docs=None):
     return parts
 
 
+_DATE_ROLE = re.compile(r"\b(?:deliver\w*|ship\w*|dispatch\w*|despatch\w*|ready|collect\w*|pick\s*-?\s*up|eta|etd"
+                        r"|arriv\w*|due|available|depart\w*|sail\w*|promis\w*|confirm\w*|lead\s*time|in\s+stock"
+                        r"|delay\w*|revised|resched\w*)\b|交货|发货|到货", re.I)
 _DOC_DATE_ROW = re.compile(r"\b(?:payment\s+(?:due|terms|date|by)|due\s+date|invoice\s+date|amount\s+due|payable"
-                           r"|pay\s+(?:by|before|on))\b", re.I)
+                           r"|pay\s+(?:by|before|on)|settle\w*|deadline|balance\s+(?:due|payable))\b", re.I)
 # a PO marker followed by digits; checked against the refs actually read (round 2)
 _PO_MARK = re.compile(r"(?:\bP\.?\s?O(?![a-z])\.?|\bpurchase\s+order\b)\s*(?:no\.?|number|nr\.?|ref\.?)?\s*[-#:_]?\s*"
                       r"((?:[A-Z]{1,4}[-/]?)?\d[\d\-/]{1,})", re.I)
@@ -189,26 +192,50 @@ _RISKY = re.compile(r"\bnot\b|n't\b|\bnever\b|\bno\s+longer\b|\bno\s+(?:eta|etd|
                     r"|\bcannot\b|\bunknown\b|\btb[acd]\b|\bto\s+be\s+(?:advised|confirmed|determined)\b|\bpending\b"
                     r"|\bunconfirmed\b|\bwithdrawn\b|\bsuperseded\b|\bvoid\b|\bprevious(?:ly)?\b|\bformer(?:ly)?\b"
                     r"|\bif\b|\bunless\b|\bsubject\s+to\b|\bprovided\s+that\b|\bmaybe\b|\bpossibly\b|\bhopefully\b"
-                    r"|\btentative\w*|待定|未定|未确认", re.I)
+                    r"|\btentative\w*|待定|未定|未确认"
+                    # round 4: questions, more conditions, ranges, withdrawals, examples, old values
+                    r"|\?|^\s*(?:can|could|is|are|has|have|do|does|did|shall|should|may)\s+(?:you|we|it|the|this|these|that|po|order|all|they|goods)\b"
+                    r"|\bwhether\b|\blet\s+(?:me|us)\s+know\s+if\b|\bplease\s+(?:advise|confirm)\s+(?:if|whether)\b"
+                    r"|\benquir\w*|\binquir\w*|\bquery\b"
+                    r"|\bupon\b|\bonly\s+(?:after|once|when)\b|\bonce\s+(?:we|you|the|payment|deposit)\b|\bconditional\w*|\bdepend\w*"
+                    r"|\b(?:after|before|until|till|between|no\s+earlier\s+than|no\s+later\s+than|earliest|latest)\s+(?:the\s+)?\d"
+                    r"|\b(?:at\s+the\s+)?(?:earliest|latest)\b"
+                    r"|\bdisregard\w*|\bignore\s+(?:the|that|this|my|our)\b|\bcancel\w*|\bretract\w*|\bcorrection\b|\bcorrected\b|\berratum\b"
+                    r"|\billustrat\w*|\bfor\s+example\b|\be\.g\.|\bhypothetical\w*|\bprovisional\w*|\bindicative\b|\bplaceholder\b"
+                    r"|\boriginal\w*|\bprior\b|\bold\b|\bearlier\b", re.I | re.M)
 # courtesy phrases that carry those words without changing any fact
 _COURTESY = re.compile(r"\b(?:please\s+)?(?:do\s+not|don't)\s+hesitate\b[^.]*|\b(?:let\s+(?:me|us)\s+know|contact\s+(?:me|us))"
-                       r"\s+if\b[^.]*|\bif\s+you\s+(?:have|need)\s+any\b[^.]*|\bif\s+(?:any|there\s+are\s+any)\s+"
-                       r"(?:questions|issues)\b[^.]*", re.I)
+                       r"\s+if\s+you\s+(?:have|need|require)\b[^.]*|\bif\s+you\s+(?:have|need)\s+any\b[^.]*|\bif\s+(?:any|there\s+are\s+any)\s+"
+                       r"(?:questions|issues)\b[^.]*|\bthank\s+you\s+for\s+your\s+(?:order|purchase\s+order|enquiry|inquiry)\b[^.]*", re.I)
 
 
+_ALWAYS = re.compile(r"\b(?:disregard\w*|withdr\w*|retract\w*|correction|corrected|erratum|superseded|illustrat\w*"
+                     r"|hypothetical\w*|provisional\w*|placeholder)\b", re.I)
+_DATE_TOK = re.compile(r"\d{1,4}[/.\-]\d{1,2}[/.\-]\d{2,4}|\b\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{4}", re.I)
 # a forwarder's "ETA TBA" is read by _labelled_dates (no ETA, nothing borrowed): not a risk there
 _LABEL_TBA = re.compile(r"\b(?:ETA|ETD)\s*[:\-]?\s*(?:is\s+)?(?:tba|tbc|to\s+be\s+(?:advised|confirmed))\b", re.I)
 
 
 def _gate(ex, parts, prof, forwarder=False):
-    """Flag the first fact sentence of the newest message that carries a risky word."""
-    for where, text in parts[:2]:                    # subject + newest body; not attachments' T&C
+    """Flag the first fact sentence of the newest message that carries a risky word.
+    An order acknowledgement's lines are checked too, but only lines that carry a
+    date: its terms and conditions ("if goods are not received…") state no date."""
+    for i, (where, text) in enumerate(parts):
         for sent in _sentences([(where, text)]):
+            if i >= 2 and not _DATE_TOK.search(sent):
+                continue
             plain = _COURTESY.sub(" ", sent)
             if forwarder:
                 plain = _LABEL_TBA.sub(" ", plain)
             m = _RISKY.search(plain)
-            if m and (_FACT_WORD.search(plain) or (prof and documents.find_refs(plain, prof))):
+            # a withdrawal or correction changes the facts around it even when its own
+            # sentence names none ("Please disregard that date.", "Correction follows.")
+            a = _ALWAYS.search(plain)
+            if a and i < 2:
+                m = a
+            elif not (m and (_FACT_WORD.search(plain) or (prof and documents.find_refs(plain, prof)))):
+                m = None
+            if m:
                 ex.flag(f"\"{sent.strip()[:140]}\" says \"{m.group(0)}\" — a negated, conditional, old or "
                         f"not-yet-known statement is not read as a fact; a human reads it; nothing proposed")
                 return
@@ -578,6 +605,15 @@ def extract(email):
             ex.flag(f"ambiguous date format ({parsed[0][2]}) — could be D/M or M/D")
         else:
             ex.confidence["date"] = 0.9
+        # round 4: a date counts only in a sentence that says what it is for. "Our next
+        # progress review is on 24/09" or "the date of your order is 24/09" is no promise.
+        for iso, where, tok, _amb, _pre in parsed:
+            text = next((t for w, t in parts if w == where), "")
+            sent = next((c for c in _sentences([(where, text)]) if tok in c), "")
+            if not _DATE_ROLE.search(sent):
+                ex.flag(f"\"{sent.strip()[:140]}\" gives {tok} without saying it is a delivery, ship, "
+                        f"ready or arrival date — a human reads it; nothing proposed")
+                break
         # "shipped. ETA 24/09": the only date is an arrival, not the ship date (round 3)
         if (ex.message_type == "shipment_notice"
                 and re.search(r"\b(?:eta|arriv\w*|deliver\w*|due)\b[^.\d]{0,24}$", parsed[0][4], re.I)):
@@ -767,6 +803,10 @@ def _schedule_eta(ex):
         if f.get("po_refs") and ex.refs and not set(f["po_refs"]) & set(ex.refs):
             ex.flag(f"{d['filename']} is about PO {', '.join(f['po_refs'])}, not the mail's "
                     f"{', '.join(ex.refs)}")
+            continue
+        if f.get("po_refs") and ex.refs and set(ex.refs) - set(f["po_refs"]):
+            ex.flag(f"{d['filename']} covers PO {', '.join(f['po_refs'])} only, but the mail also names "
+                    f"{', '.join(sorted(set(ex.refs) - set(f['po_refs'])))} — its ETA is not shared; a human assigns it")
             continue
         de = f.get("destination_eta")
         if not de:

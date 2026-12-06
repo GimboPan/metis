@@ -56,16 +56,26 @@ def _title_kind(text):
     three non-empty lines, or is a line of its own (just the title, upper-case or
     alone) among the first eight: letterheads push "COMMERCIAL INVOICE" down to
     line 4 or 5 (round 3)."""
-    lines = [l.strip() for l in (text or "").splitlines() if l.strip()][:8]
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
     head = "\n".join(lines[:3])
     hits = [(m.start(), kind) for kind, pat in _HEADER_KINDS
             for m in [re.search(pat, head, re.I)] if m]
-    if hits:
-        return min(hits)[1]
+    first = min(hits)[1] if hits else None
+    # a title on a line of its own, anywhere: a letterhead or cover text can push
+    # "COMMERCIAL INVOICE" far down (round 3: line 4–5; round 4: line 9)
+    alone = []
     for l in lines[3:]:
         for kind, pat in _HEADER_KINDS:
             if re.fullmatch(r"(?:" + pat + r")(?:\s*(?:no\.?|#)?\s*[-:#]?\s*[A-Z0-9-]*)?", l, re.I) and (l.isupper() or len(l) < 40):
-                return kind
+                alone.append(kind)
+    if first and not alone:
+        return first
+    if not first and alone:
+        return alone[0]
+    if first and alone:
+        # a money document's title below an acknowledgement / schedule header: the
+        # document is (also) an invoice — never read as a delivery promise
+        return INVOICE if INVOICE in alone and first != INVOICE else first
     return None
 
 
@@ -287,6 +297,11 @@ _DEST = re.compile(r"\b(?:port\s+of\s+discharge|discharge\s+port|final\s+destina
                    r"(?:\s*\(POD\))?\s*[:=\-]\s*" + _PORT, re.I)
 # "Port of discharge Cinder Reach": the same label with no separator (round 3)
 _DEST_BARE = re.compile(r"\b(?:port\s+of\s+discharge|discharge\s+port)\b[ \t]+(?!ETA\b|ETD\b|is\b|was\b)" + _PORT, re.I)
+# "Discharge port is now Cinder Reach", "destination changed to …": a new destination (round 4)
+_DEST_CHANGE = re.compile(r"\b(?:port\s+of\s+discharge|discharge\s+port|final\s+destination|destination(?:\s+port)?|POD)\b"
+                          r"\s+(?:is\s+now|has\s+(?:been\s+)?changed\s+to|changed\s+to|is\s+changed\s+to|will\s+(?:now\s+)?be|now)\s+" + _PORT, re.I)
+# a value withdrawn on the notice, or one still to come
+_WITHDRAWN = re.compile(r"\b(?:withdrawn|cancel\w*|void|no\s+longer\s+valid|disregard\w*|superseded)\b|\bto\s+follow\b", re.I)
 # "Ember Quay / Cinder Reach", "Ember Quay or Cinder Reach": a second port in the same field
 _PORT_MORE = re.compile(r"\s*(?:/|&|,|\bor\b|\band\b)\s*" + _PORT, re.I)
 # a destination label we could see but not read ("POD Ember Quay" with no separator)
@@ -316,10 +331,12 @@ def _schedule(att, text, prof):
     M/D token stays raw (read_date)."""
     dests = []
     def add(port):
-        port = port.strip()
+        port = port.strip().rstrip(".,;:")
+        if re.fullmatch(r"(?i)tb[acd]|unknown|pending|n/?a", port):
+            return                                 # "POD: TBD" names no port (the ETA check reports it)
         if not any(_same_port(port, d) for d in dests):
             dests.append(port)
-    for rx in (_DEST, _DEST_BARE):
+    for rx in (_DEST, _DEST_BARE, _DEST_CHANGE):
         for m in rx.finditer(text):
             add(m.group(1))
             end = m.end()
@@ -343,12 +360,20 @@ def _schedule(att, text, prof):
             legs.append(item)
             if dest and item["eta"] and _same_port(item["to"], dest):
                 cands.append((item["eta"], n, raw.strip(), False))
-            continue
+            # the rest of the line after the leg can revise it ("…ETA 09 Nov; revised
+            # destination ETA: TBC") — it is read like any other line (round 4)
+            line = line[(eta or etd).end():]
+            if not line.strip():
+                continue
         # "Destination ETA: 3 Oct 2026" / "ETA Ember Quay: 3 Oct 2026". The date must
         # follow the label directly: "Destination ETA: TBC. Next review: 12 Nov" has none.
         # One line may hold several clauses ("Previous destination ETA: 02 Nov;
         # revised destination ETA: TBC"): each is read on its own (round 3).
-        for clause in re.split(r";|\s\|\s", line):
+        if _WITHDRAWN.search(line) and re.search(r"\b(?:ETA|arrival|estimate|date)\b", line, re.I):
+            # "Destination ETA: 09 Nov 2026 (withdrawn)", "Current estimate to follow"
+            pending.append((n, raw.strip(), True))
+            continue
+        for clause in re.split(r";|\s\|\s|(?<=\S)[.,]\s+(?=(?:revised|updated|current|new|latest|amended|previous|prior|old|original|destination|final|POD|ETA)\b)", line, flags=re.I):
             label = re.search(r"\b(?:destination|final|POD)\s+ETA\b", clause, re.I)
             if not label and dest:
                 label = re.search(r"\bETA\s+(?:at\s+)?" + re.escape(dest) + r"\b", clause, re.I)

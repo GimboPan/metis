@@ -367,3 +367,36 @@ one, the reader stops trying to interpret risky sentences at all:
   Every destination-port declaration counts, including "Port of discharge
   Cinder Reach" (no colon) and "Ember Quay / Cinder Reach" in one field.
 
+
+## Round 4: one answer per mail, and no draft from a question (added 2026-12-07)
+
+- **Not a statement, not a draft.** A sentence that asks ("Can you confirm
+  whether…", "Dispatch enquiry for 24/09"), sets a condition ("only upon
+  receipt of your deposit", "only after 24/09"), withdraws ("Please disregard
+  that date.", "Correction follows."), or calls a value original / prior goes
+  to a human with that sentence quoted. Withdrawal words count even in a
+  sentence that names no fact. Courtesy lines ("If you have any questions…")
+  are still ignored.
+- **A date must say what it is for.** "Our next progress review is on
+  24/09/2026" names no delivery, ship, ready or arrival: no draft.
+- **An acknowledgement's own lines are checked.** Lines with a date in an
+  order acknowledgement go through the same gate ("Delivery date: 24/09/2026
+  (not confirmed)." → human); its terms and conditions, which carry no date,
+  do not. A standalone "COMMERCIAL INVOICE" title anywhere in a file named
+  like a confirmation makes it an invoice; "Settlement deadline" and similar
+  payment labels are terms, never a delivery date.
+- **Delay notices, every clause.** Clauses split on "." and "," before a
+  label as well as ";"; the rest of a leg line is read after the leg
+  ("…ETA 09 Nov 2026; revised destination ETA: 17 Nov 2026" → 17 Nov). A
+  withdrawn ETA or "current estimate to follow" blocks. "Discharge port is
+  now Cinder Reach" is a second destination. A notice that covers only one of
+  the mail's POs gives its ETA to none of them.
+- **One mail, one answer.** The same bytes under another key — exported
+  without its Message-ID, a conflict / reused-ID row, an earlier version's key,
+  a Message-ID domain written in capitals — answer from that row: still held,
+  already read (with each draft's current state), or linked. An earlier
+  version's identity question left as "human" becomes a hold, never a retry
+  that drafts. A mail an earlier version may have read as a different status
+  step (ready vs shipped) is held with that old decision shown, until
+  `metis release … --as new`. Stored facts without quantities (v1) can no
+  longer vouch that a changed mail says the same thing.

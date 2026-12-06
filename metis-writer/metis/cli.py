@@ -235,7 +235,7 @@ def cmd_inbox(a):
         if r["outcome"] == "drafted":
             print(f"{'':27}drafts: " + ", ".join(f"#{i}" for i in r["event_ids"]))
         elif r["reason"]:
-            print(f"{'':27}{r['reason']}")
+            print(f"{'':27}{intake.live_reason(st, r['reason'])}")
         if r["outcome"] == "held":
             print(f"{'':27}key: {r['msg_key']}  (metis release <key> --as new|same)")
 

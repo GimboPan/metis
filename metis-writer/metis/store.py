@@ -350,6 +350,11 @@ class Store:
                         (outcome, reason, now, msg_key))
         return self.db.execute("SELECT changes()").fetchone()[0]
 
+    def hold_intake(self, msg_key, now):
+        """An earlier version left an identity question as 'human'; it becomes a sticky hold."""
+        self.db.execute("UPDATE intake_log SET outcome='held', last_seen=? WHERE msg_key=? AND outcome='human'",
+                        (now, msg_key))
+
     def touch_intake(self, msg_key, source, now):
         """A duplicate reading: count it, change nothing else."""
         self.db.execute("UPDATE intake_log SET attempts=attempts+1, last_source=?, last_seen=? "
