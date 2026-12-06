@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from metis import seed, intake, timer          # noqa: E402
+from metis import seed, intake, timer, msgkey  # noqa: E402
 from metis.emailfmt import parse_file, parse_text   # noqa: E402
 
 
@@ -1597,6 +1597,210 @@ class RoundTwoIdentity(unittest.TestCase):
         self.assertIn("before this version recorded message keys", res["reason"])
         self.assertIn(f"event #{legacy}", res["reason"])
         self.assertEqual(self._states(), ["rejected"])
+
+
+class RoundThreeGate(unittest.TestCase):
+    """Codex acceptance round 3: drafts come only from sentences Metis reads
+    safely. A fact sentence with a negation, a condition, an old or a
+    not-yet-known value goes to a human with that sentence, no value proposed;
+    quoted (">") lines never supply a ref, qty or date."""
+
+    setUp, tearDown = RoundTwoEvidenceRoles.setUp, RoundTwoEvidenceRoles.tearDown
+    _run, _drafts = RoundTwoEvidenceRoles._run, RoundTwoEvidenceRoles._drafts
+
+    def _held(self, body, why, **kw):
+        res = self._run(body, **kw)
+        self.assertTrue(res["unmatched"], body)
+        self.assertEqual(res["proposals"], [], body)
+        self.assertIn(why, res["reason"], body)
+        return res
+
+    # 108. negated / not-yet-known / conditional fact sentences: no draft, the sentence quoted
+    def test_risky_fact_sentence(self):
+        self._held("PO 7408251 is not ready to be shipped. We will advise when it is ready.", 'says "not"')
+        self._held("PO 7408251 can ship on 21/09/2026 if you confirm the artwork.", 'says "if"')
+        self._held("PO 7408251 delivery date is still pending, previously 24/09/2026.", "not read as a fact")
+        # a courtesy line carries the same words without touching a fact
+        d = self._drafts(self._run("PO 7408251 is ready for collection.\n"
+                                   "Please do not hesitate to contact us if you have any questions about PO 7408251."))
+        self.assertEqual(d["KES-7408251"][0], "ready_for_collection")
+
+    # 109. quoted history supplies no PO, quantity or date
+    def test_quoted_lines_are_not_evidence(self):
+        for body in ("PO 7408251 is ready for collection.\n> Previous PO 7409762 was ready for collection.",
+                     "PO 7408251 is ready for collection.\n> Qty 800 was quoted previously."):
+            res = self._run(body)
+            self.assertEqual(list(self._drafts(res)), ["KES-7408251"], body)
+            self.assertIsNone(res["extraction"].qty, body)
+
+    # 110. buyer dates with "=", ready-to-be-loaded-and-shipped, shipped + ETA only, a date is no batch
+    def test_roles_round_three(self):
+        self._held("PO 7408251 confirmed. Your RDD = 2026-10-19.", "our requested date")
+        d = self._drafts(self._run("PO 7408251 is ready to be loaded and shipped on 21/09/2026."))
+        self.assertEqual(d["KES-7408251"][:2], ("ready_for_collection", {"ready_date": "2026-09-21"}))
+        self._held("PO 7408251 shipped. ETA 24/09/2026.", "not the ship date")
+        d = self._drafts(self._run("PO 7408251 confirmed for delivery 2026-09-24."))
+        self.assertEqual(d["KES-7408251"], ("confirmed", {"promised_date": "2026-09-24"}, None))
+
+    # 111. order lists: an unreadable code is an order; bare "or" joins orders; "either gate" does not
+    def test_order_lists(self):
+        self._held("Delivery# 83140 for PO#7408251 and Delivery# 83141 for PO#QZ-91 are ready for collection.",
+                   'names PO "PO#QZ-91"')
+        res = self._held("Delivery# 83140 is ready for collection under PO#7408251 or Po_7409762.",
+                         "offered to more than one PO")
+        self.assertEqual(res["extraction"].evidence["unassigned_deliveries"], ["83140"])
+        d = self._drafts(self._run("Delivery# 83140 for PO#7408251 is ready for collection at either gate.\n"
+                                   "Delivery# 83141 for PO#7409762 is ready for collection."))
+        self.assertEqual({k: v[2] for k, v in d.items()}, {"KES-7408251": ["83140"], "KES-7409762": ["83141"]})
+
+    # 112. an invoice title under a letterhead; a payment clause on the delivery-date line
+    def test_documents_round_three(self):
+        pdf = lambda rows: [("confirmation-83140.pdf", "\n".join(rows))]
+        self._held("PO 7408251 confirmed. Please see attached.", "its title says invoice",
+                   atts=pdf(["Fixture Billing Desk", "Fixture export copy", "Customer copy",
+                             "COMMERCIAL INVOICE", "Pay by: 28/11/2026"]))
+        d = self._drafts(self._run("PO 7408251 confirmed. Please see attached.",
+                                   atts=pdf(["ORDER CONFIRMATION", "Delivery date: 24/09/2026   Payment terms: net 30"])))
+        self.assertEqual(d["KES-7408251"][:2], ("confirmed", {"promised_date": "2026-09-24"}))
+
+    # 113. delay notice clauses: revised replaces, a pending revised value blocks, every port counts
+    @unittest.skipUnless(PDF_OK, "pdfplumber not installed")
+    def test_schedule_clauses(self):
+        head = ["DELAY NOTICE", "Your ref: PO 7408251", "Port of discharge: Ember Quay"]
+        leg = "Leg 2 Cinder Reach -> Ember Quay ETD 23 Oct 2026 ETA 09 Nov 2026"
+        held = {"not known yet": [leg, "Revised destination ETA: not yet confirmed. Next review: 12 Nov 2026"],
+                "not known yet (line 4": ["Destination ETA: 02 Nov 2026; revised destination ETA: TBC"],
+                "more than one destination port": [leg, "Port of discharge Cinder Reach"],
+                "more than one destination port (": ["Port of discharge: Ember Quay / Cinder Reach",
+                                                     "Destination ETA: 09 Nov 2026"]}
+        taken = {"same line": ["Previous destination ETA: 02 Nov 2026; revised destination ETA: 09 Nov 2026"],
+                 "replaces TBC": ["Destination ETA: TBC", "Revised destination ETA: 09 Nov 2026"]}
+        for why, rows in list(held.items()) + list(taken.items()):
+            t = LongMailAndEvidence(methodName="runTest")
+            t.tmp, t.st = self.tmp, seed.build(":memory:")
+            t._booked()
+            rows = (head if not rows[0].startswith("Port of discharge:") else head[:2]) + rows
+            res = t._fwd_mail(rows)
+            if why in held:
+                self.assertTrue(res["unmatched"], why)
+                self.assertIn(why, res["reason"])
+            else:
+                self.assertEqual(json.loads(t.st.event(res["proposals"][0])["payload"]), {"eta": "2026-11-09"}, why)
+            t.st.close()
+
+
+class RoundThreeIdentity(unittest.TestCase):
+    """Codex acceptance round 3: a hold is sticky until a human releases it; a
+    reused Message-ID compares quantities, lines and document rows; sending
+    seconds tell two mails apart; an upgraded database finds its old keys."""
+
+    SENDER, SUBJECT = RoundTwoIdentity.SENDER, RoundTwoIdentity.SUBJECT
+    setUp, tearDown = RoundTwoIdentity.setUp, RoundTwoIdentity.tearDown
+    _eml, _msg, _read, _states = RoundTwoIdentity._eml, RoundTwoIdentity._msg, RoundTwoIdentity._read, RoundTwoIdentity._states
+    READY = "PO 7408251 is ready for collection."
+
+    # 114. a held near-duplicate stays held on every re-read; `release --as same` files it, nothing drafted
+    def test_hold_is_sticky_until_released(self):
+        first = self._read(self._eml("a.eml", self.READY))
+        self.st.reject(first["proposals"][0], "fixture", NOW)
+        copy = self._msg("a.msg", self.READY + "\n[inline logo]")
+        for _ in range(3):
+            res = self._read(copy)
+            self.assertTrue(res.get("held"), res["reason"])
+            self.assertEqual(res["proposals"], [])
+        self.assertEqual(self._states(), ["rejected"])
+        key = res["intake"]["msg_key"]
+        self.assertEqual([r["outcome"] for r in self.st.intake_records("human")], ["held"])
+        with self.st.transaction():
+            self.assertEqual(self.st.release_intake(key, "ignored", "linked", NOW), 1)
+        again = self._read(copy)
+        self.assertTrue(again["duplicate"])
+        self.assertEqual(self._states(), ["rejected"])
+
+    # 115. `release --as new` reads it as its own message on the next import
+    def test_release_as_new(self):
+        self._read(self._eml("a.eml", self.READY))
+        res = self._read(self._eml("b.eml", self.READY, date="Fri, 18 Sep 2026 10:00:40 +0000"))
+        self.assertTrue(res.get("held"))
+        with self.st.transaction():
+            self.st.release_intake(res["intake"]["msg_key"], "human", "a second notice", NOW)
+        self.assertEqual(len(self._read(self._eml("b.eml", self.READY, date="Fri, 18 Sep 2026 10:00:40 +0000"))["proposals"]), 1)
+
+    # 116. seconds apart: same text -> held; new facts -> a new message
+    def test_sending_seconds(self):
+        self._read(self._eml("a.eml", self.READY, date="Fri, 18 Sep 2026 10:00:03 +0000"))
+        same = self._read(self._eml("b.eml", self.READY, date="Fri, 18 Sep 2026 10:00:59 +0000"))
+        self.assertTrue(same.get("held"))
+        new = self._read(self._eml("c.eml", "PO 7408251 shipped on 24/09/2026.", date="Fri, 18 Sep 2026 10:00:31 +0000"))
+        self.assertEqual(len(new["proposals"]), 1, new["reason"])
+
+    # 117. same Message-ID: a changed quantity is a conflict; a reused ID is its own row; replaying the first is the first
+    def test_reused_id_details(self):
+        mid = "<L503@fixture.example>"
+        self._read(self._eml("q8.eml", self.READY + " Qty 8.", mid=mid))
+        q80 = self._read(self._eml("q80.eml", self.READY + " Qty 80.", mid=mid))
+        self.assertTrue(q80.get("held"))
+        self.assertIn("says something different", q80["reason"])
+        other = self._eml("other.eml", self.READY, mid=mid)
+        with open(other, "rb") as f:
+            raw = f.read().replace(self.SUBJECT.encode(), b"Other fixture bulletin")
+        with open(other, "wb") as f:
+            f.write(raw)
+        self.assertIn("already used by a different mail", self._read(other)["reason"])
+        outcomes = sorted(r["outcome"] for r in self.st.intake_records())
+        self.assertEqual(outcomes, ["drafted", "held", "held"])
+        mid2 = "<L504@fixture.example>"
+        unknown = self._eml("u.eml", "PO 7724189 is ready for collection.", mid=mid2)
+        self._read(unknown)
+        self.assertTrue(self._read(self._eml("k.eml", self.READY, mid=mid2)).get("held"))
+        back = self._read(unknown)
+        self.assertFalse(back.get("duplicate"))
+        self.assertIn("7724189", back["reason"])
+
+    # 118. an export with a Message-ID of a mail first read without one: held, not drafted again
+    def test_id_and_no_id_exports(self):
+        first = self._read(self._eml("a.eml", self.READY))
+        self.st.reject(first["proposals"][0], "fixture", NOW)
+        self.assertTrue(self._read(self._msg("a.msg", self.READY, mid="<X1@fixture.example>")).get("held"))
+        self.assertEqual(self._states(), ["rejected"])
+
+    # 119. upgrades: an a9514df "shipped" payload, a ledger keyed by the date-era digest, a row with no facts
+    def test_upgrades(self):
+        path = self._eml("s.eml", "PO 7408251 shipped on 24/09/2026.")
+        old = self.st.propose("KES-7408251", "shipped", {"promised_date": "2026-09-24"}, {"source": "s.eml"}, NOW)
+        self.st.reject(old, "fixture", NOW)
+        self.assertIn("this mail may already have been read", self._read(path)["reason"])
+        self.assertEqual(self._states(), ["rejected"])
+
+        self.st.close()
+        self.st = seed.build(os.path.join(self.tmp, "t2.db"))
+        e = parse_file(path)
+        ev = self.st.propose("KES-7408251", "shipped", {"etd": "2026-09-24"},
+                             {"source": "s.eml", "message_key": "sha:old"}, NOW)
+        self.st.reject(ev, "fixture", NOW)
+        with self.st.transaction():
+            legacy = "sha:" + msgkey.content_digest(e, e["date"])
+            self.st.save_intake({"msg_key": legacy, "key_kind": "content", "content_sha": legacy[4:],
+                                 "outcome": "drafted", "event_ids": [ev], "source": "s.eml"}, NOW)
+        self.assertTrue(self._read(path)["duplicate"])
+
+        mid = "<L9@fixture.example>"
+        ready = parse_file(self._eml("r.eml", self.READY, mid=mid))
+        with self.st.transaction():
+            self.st.save_intake({"msg_key": "mid:L9@fixture.example", "key_kind": "message-id",
+                                 "content_sha": msgkey.content_digest(ready, ready["date"]), "sender": self.SENDER,
+                                 "subject": self.SUBJECT, "outcome": "drafted", "event_ids": [], "source": "r.eml"}, NOW)
+        res = self._read(self._eml("r2.eml", "PO 7408251 shipped on 24/09/2026.", mid=mid))
+        self.assertTrue(res.get("held"))
+        self.assertIn("cannot be compared", res["reason"])
+
+    # 120. a file name is not evidence: a new confirmation under an old export name drafts
+    def test_filename_is_not_evidence(self):
+        old = self.st.propose("KES-7408251", "confirmed", {"promised_date": "2026-09-25"}, {"source": "c.eml"}, NOW)
+        self.st.reject(old, "fixture", NOW)
+        res = self._read(self._eml("c.eml", "PO 7408251 confirmed for 28/09/2026.", mid="<N1@fixture.example>"))
+        self.assertEqual(len(res["proposals"]), 1, res["reason"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

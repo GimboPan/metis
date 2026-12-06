@@ -67,14 +67,15 @@ def _iso(dt):
 
 
 def _sent(dt):
-    """The sending moment in UTC, to the minute: part of a message's identity
-    when it has no Message-ID (two mails on one day are not one mail). Minute
-    precision so the .eml header and the .msg submit time agree."""
+    """The sending moment in UTC, to the second: part of a message's identity
+    when it has no Message-ID (two mails a minute apart are two mails). intake
+    compares the minute to find a mail that may be the same one exported twice
+    (.eml header and .msg submit time can differ by seconds)."""
     if not dt:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _decode_text_part(part) -> str:

@@ -32,18 +32,23 @@ intake_log in the same transaction as its drafts:
   - two imports racing each other serialise on the database write lock; a
     crash mid-way rolls back the drafts and the ledger row together.
 
-Three cases where "same message?" cannot be answered by the key alone go to a
-human, never to a silent merge or a second draft (Codex acceptance round 2):
+When "same message?" cannot be answered by the key alone, the mail is HELD
+for a human, never silently merged and never drafted again (Codex acceptance
+rounds 2 and 3):
   - a Message-ID that comes back with different business facts (it was
-    "ready", now it says "shipped 24/09"): a conflict, recorded in the ledger
-    under its own row, nothing written;
-  - no Message-ID, and a mail with the same sender, subject and sending
-    minute was already read (the .eml and .msg exporters rendered the body
-    differently): a near duplicate, linked by a human;
-  - a database written before message keys existed: a draft identical to an
-    event already on the line (same kind and payload, or read from the same
-    file) is held for a human to link, so an approved or rejected decision
-    never comes back as a new draft after the upgrade.
+    "ready", now "shipped 24/09"; qty 8 is now 80; another item on the
+    packing slip), or with a different sender / subject: recorded under its
+    own ledger row (`<key>#conflict:…`, `<key>#reuse:…`);
+  - a mail with the same sender, subject and sending minute as one already
+    read under another key (the .eml and .msg exports, an ID-less and an ID'd
+    export, two ID-less mails seconds apart with one text). Two mails whose
+    sending SECONDS differ and whose facts differ are two messages;
+  - a database written before message keys existed: an earlier event of the
+    same kind and equivalent payload on the line (a status step — ready,
+    shipped, booked — whatever its payload). A file name is never evidence.
+A hold is sticky: reading the mail again returns the hold, counted, until a
+person runs `metis release <key> --as new|same`. A ledger written by an
+earlier version is found under the key that version used (msgkey.legacy_keys).
 """
 
 import json
@@ -77,13 +82,29 @@ def _human(reason):
     return {"extraction": None, "proposals": [], "unmatched": True, "reason": reason}
 
 
-def _facts(ex):
-    """The business facts a reading produced: what a reused Message-ID is compared on."""
+def _facts(ex, v=2):
+    """The business facts a reading produced: what a reused Message-ID, or a mail
+    that looks like one already read, is compared on. v2 (round 3) adds what a
+    line would receive: quantity, line, and every document item row (item, qty, PO).
+    An attachment with no item rows (a logo, a slip without a table) is not a fact."""
     if ex is None:
         return None
-    return json.dumps({"party": ex.party, "type": ex.message_type, "refs": sorted(ex.refs),
-                       "date": ex.promised_date, "transit": ex.transit,
-                       "deliveries": {k: sorted(v) for k, v in ex.deliveries.items()}}, sort_keys=True)
+    f = {"party": ex.party, "type": ex.message_type, "refs": sorted(ex.refs),
+         "date": ex.promised_date, "transit": ex.transit,
+         "deliveries": {k: sorted(v) for k, v in ex.deliveries.items()}}
+    if v >= 2:
+        f.update({"v": 2, "qty": ex.qty, "line": ex.line_ref,
+                  "rows": sorted(json.dumps([d["kind"], row], sort_keys=True) for d in ex.documents
+                                 for row in d.get("fields", {}).get("lines", []))})
+    return json.dumps(f, sort_keys=True)
+
+
+def _same_facts(ex, stored):
+    """Compare with what was stored, in the shape it was stored in."""
+    if stored is None:
+        return False          # read before facts were recorded: cannot tell -> a human decides
+    v = json.loads(stored).get("v", 1)
+    return _facts(ex, v) == stored
 
 
 def _record(email, key, key_kind, digest, source_name, res, outcome=None):
@@ -101,79 +122,139 @@ def _states(store, ids):
 
 
 def _held(store, email, now, source_name, key, key_kind, digest, ex, reason):
-    """Record a human hold under its own ledger row (re-reading it is counted,
-    not re-decided) and return it. Nothing is written to any line."""
+    """Record an identity hold under its own ledger row and return it. A hold is
+    sticky: reading the same mail again returns the hold (counted), never a
+    draft, until a human runs `metis release` on it. Nothing is written."""
     res = {"extraction": ex, "proposals": [], "unmatched": True, "ignored": False, "reason": reason}
     prev = store.intake_record(key)
     if prev is None:
-        store.save_intake(_record(email, key, key_kind, digest, source_name, res, "human"), now)
+        store.save_intake(_record(email, key, key_kind, digest, source_name, res, "held"), now)
     else:
         store.touch_intake(key, source_name, now)
     res["duplicate"] = False
+    res["held"] = True
     res["intake"] = {"msg_key": key, "key_kind": key_kind,
                      "attempt": (prev["attempts"] + 1) if prev else 1, "retry_of_human": False}
     return res
 
 
-def _near_duplicate(store, email, key, key_kind):
-    """A mail whose sender, subject and sending minute match a mail already read
-    under another key: the same message, rendered differently. For a content
-    key any such mail counts; for a Message-ID only one whose ID differs in
-    letter case alone (an ID's left side is case-sensitive, so case alone
-    can't prove it is the same mail — together with sender, subject and minute
-    a human is asked)."""
+def _still_held(store, email, now, source_name, rec, key_kind):
+    store.touch_intake(rec["msg_key"], source_name, now)
+    return {"extraction": _extract.extract(email), "proposals": [], "unmatched": True, "ignored": False,
+            "duplicate": False, "held": True,
+            "reason": (f"still held for a human (first held {rec['first_seen']}): "
+                       f"{(rec['reason'] or '').removesuffix('; nothing written')} — release it with "
+                       f"`metis release {rec['msg_key']} --as new|same`; nothing written"),
+            "intake": {"msg_key": rec["msg_key"], "key_kind": key_kind,
+                       "attempt": rec["attempts"] + 1, "retry_of_human": False}}
+
+
+def _minute(sent):
+    return (sent or "")[:16]
+
+
+def _near_duplicate(store, email, key, key_kind, ex):
+    """A mail already read under another key with the same sender, subject and
+    sending minute: probably the same message in another rendering or export.
+    Not a near duplicate when:
+      - both carry Message-IDs that differ beyond letter case (two messages);
+      - both carry the sending second, the seconds differ AND the facts differ
+        (a real follow-up a minute later).
+    Otherwise a human links it — including a mail with a Message-ID whose twin
+    was read without one, and two ID-less mails seconds apart with one text."""
     sent = email.get("sent")
     if not sent:
         return None
     me = msgkey.identity(email)
     for r in store.intake_records():
-        if (r["msg_key"] != key and r["outcome"] in ("drafted", "ignored") and r["sent_at"] == sent
-                and msgkey.identity({"sender": r["sender"], "subject": r["subject"]}) == me
-                and (key_kind == "content" or r["msg_key"].lower() == key.lower())):
-            return r
+        if (r["msg_key"] == key or "#" in r["msg_key"] or _minute(r["sent_at"]) != _minute(sent)
+                or msgkey.identity({"sender": r["sender"], "subject": r["subject"]}) != me):
+            continue
+        if (key_kind == "message-id" and r["key_kind"] == "message-id"
+                and r["msg_key"].lower() != key.lower()):
+            continue
+        seconds = len(sent) > 17 and len(r["sent_at"] or "") > 17
+        if seconds and sent != r["sent_at"] and not _same_facts(ex, r["facts"]):
+            continue
+        return r
+    return None
+
+
+def _find_prev(store, email, key):
+    """The ledger row for this message — under today's key or, after an upgrade,
+    under the key an earlier version gave it."""
+    prev = store.intake_record(key)
+    if prev is not None:
+        return prev
+    for old in msgkey.legacy_keys(email):
+        if old != key:
+            prev = store.intake_record(old)
+            if prev is not None:
+                return prev
     return None
 
 
 def run_intake(store, email, now, source_name="email"):
     key, key_kind, digest = msgkey.key_for(email)
+    forms = msgkey.digest_forms(email)
     with store.transaction():
-        prev = store.intake_record(key)
+        # a conflict / reused-ID row of this exact content: answer from it
+        for side in (f"{key}#conflict:{digest[:16]}", f"{key}#reuse:{digest[:16]}"):
+            rec = store.intake_record(side)
+            if rec is None:
+                continue
+            if rec["outcome"] == "held":
+                return _still_held(store, email, now, source_name, rec, key_kind)
+            if rec["outcome"] in ("drafted", "ignored"):
+                store.touch_intake(side, source_name, now)
+                return _already_read(store, email, rec, key_kind)
+            return _process(store, email, now, source_name, side, key_kind, digest, rec)
+
+        prev = _find_prev(store, email, key)
         if prev is None:
-            twin = _near_duplicate(store, email, key, key_kind)
+            ex = _extract.extract(email)
+            twin = _near_duplicate(store, email, key, key_kind, ex)
             if twin is not None:
-                return _held(store, email, now, source_name, key, key_kind, digest, _extract.extract(email),
-                             f"{'no Message-ID' if key_kind == 'content' else 'a Message-ID differing only in letter case'}"
-                             f", and a mail from the same sender with the same subject, sent "
-                             f"the same minute ({email.get('sent')}), was already read as "
-                             f"{twin['first_source']} (its drafts: {_states(store, twin['event_ids'])}) — "
-                             f"probably the same mail in another format; a human links or discards it; "
-                             f"nothing written")
-        if prev is not None:
-            if key_kind == "message-id" and msgkey.identity(email) != msgkey.identity(
-                    {"sender": prev["sender"], "subject": prev["subject"]}):
-                return {"extraction": None, "proposals": [], "unmatched": True, "ignored": False,
-                        "duplicate": False, "intake": {"msg_key": key, "key_kind": key_kind},
-                        "reason": (f"Message-ID already used by a different mail "
-                                   f"(first: '{prev['subject']}' from {prev['sender']}, "
-                                   f"read as {prev['first_source']}) — needs a human; "
-                                   f"nothing written")}
-            if (key_kind == "message-id" and prev["outcome"] in ("drafted", "ignored")
-                    and prev["content_sha"] != digest):
-                # the bytes differ: another rendering of the same mail, or the ID reused with new facts?
-                ex = _extract.extract(email)
-                if prev["facts"] is not None and _facts(ex) != prev["facts"]:
-                    ckey = f"{key}#conflict:{digest[:16]}"
-                    return _held(store, email, now, source_name, ckey, key_kind, digest, ex,
-                                 f"same Message-ID as the mail first read as {prev['first_source']} "
-                                 f"({prev['first_seen']}; its drafts: {_states(store, prev['event_ids'])}), "
-                                 f"but it says something different now — a human decides which is right; "
-                                 f"nothing written")
-            if prev["outcome"] in ("drafted", "ignored"):
-                store.touch_intake(key, source_name, now)
-                return _already_read(store, email, prev, key_kind)
-            # outcome 'human': fall through and try again with today's data
-        res = _run(store, email, now, source_name, key)
-        store.save_intake(_record(email, key, key_kind, digest, source_name, res), now)
+                return _held(store, email, now, source_name, key, key_kind, digest, ex,
+                             ("a Message-ID differing only in letter case, and " if key_kind == "message-id"
+                              and twin["msg_key"].lower() == key.lower() else "") +
+                             f"a mail from the same sender with the same subject, sent the same minute "
+                             f"({email.get('sent')}), was already read as {twin['first_source']} "
+                             f"({twin['outcome']}; its drafts: {_states(store, twin['event_ids'])}) — "
+                             f"probably the same mail in another format or export; a human links or "
+                             f"releases it; nothing written")
+            return _process(store, email, now, source_name, key, key_kind, digest, None)
+
+        if prev["outcome"] == "held":
+            return _still_held(store, email, now, source_name, prev, key_kind)
+        if key_kind == "message-id" and msgkey.identity(email) != msgkey.identity(
+                {"sender": prev["sender"], "subject": prev["subject"]}):
+            return _held(store, email, now, source_name, f"{key}#reuse:{digest[:16]}", key_kind, digest,
+                         _extract.extract(email),
+                         f"Message-ID already used by a different mail (first: '{prev['subject']}' from "
+                         f"{prev['sender']}, read as {prev['first_source']}) — needs a human; nothing written")
+        if prev["content_sha"] not in forms:
+            # the bytes differ: another rendering of the same mail, or the ID reused with new facts?
+            ex = _extract.extract(email)
+            if not _same_facts(ex, prev["facts"]):
+                why = ("it was read before this version recorded what a mail said, so the two cannot be "
+                       "compared" if prev["facts"] is None else "but it says something different now")
+                return _held(store, email, now, source_name, f"{key}#conflict:{digest[:16]}", key_kind,
+                             digest, ex,
+                             f"same Message-ID as the mail first read as {prev['first_source']} "
+                             f"({prev['first_seen']}, {prev['outcome']}; its drafts: "
+                             f"{_states(store, prev['event_ids'])}), {why} — a human decides which is "
+                             f"right; nothing written")
+        if prev["outcome"] in ("drafted", "ignored"):
+            store.touch_intake(prev["msg_key"], source_name, now)
+            return _already_read(store, email, prev, key_kind)
+        # outcome 'human' (missing order / profile): the same mail, tried again with today's data
+        return _process(store, email, now, source_name, prev["msg_key"], key_kind, digest, prev)
+
+
+def _process(store, email, now, source_name, key, key_kind, digest, prev):
+    res = _run(store, email, now, source_name, key)
+    store.save_intake(_record(email, key, key_kind, digest, source_name, res), now)
     res["duplicate"] = False
     res["intake"] = {"msg_key": key, "key_kind": key_kind,
                      "attempt": (prev["attempts"] + 1) if prev else 1,
@@ -317,9 +398,12 @@ def _run(store, email, now, source_name, msg_key):
 
 def _legacy_twins(store, targets, kind, payload, source_name):
     """Events written before message keys existed (no message_key in their
-    provenance) that say the same thing on the same line, or came from the
-    same file. Only such events are compared: in a database written by this
-    version a new message is told apart by its key, never by its wording."""
+    provenance) that may be this mail's earlier reading: same kind on the same
+    line and an equivalent payload — or, for a status step (ready, shipped,
+    booked), any earlier one, since the same step does not happen twice. A
+    file name is never evidence (round 3: a new mail exported under an old
+    name is a new mail). In a database written by this version a new message
+    is told apart by its key, never by its wording."""
     out = []
     for line, _ in targets:
         for ev in store.events(line["line_id"]):
@@ -328,9 +412,12 @@ def _legacy_twins(store, targets, kind, payload, source_name):
             prov = json.loads(ev["provenance"] or "{}")
             if "message_key" in prov or prov.get("source") in (None, "unit"):
                 continue
-            if json.loads(ev["payload"] or "{}") == payload or prov.get("source") == source_name:
-                out.append(f"event #{ev['event_id']} on {line['line_id']} ({ev['state']}, read from "
-                           f"{prov.get('source')}) says the same")
+            old = json.loads(ev["payload"] or "{}")
+            if kind == "shipped" and "promised_date" in old and "etd" not in old:
+                old = {"etd": old["promised_date"]}      # how a9514df recorded "shipped on <date>"
+            if old == payload or kind in ("ready_for_collection", "shipped", "booked"):
+                out.append(f"event #{ev['event_id']} on {line['line_id']} ({ev['state']}, "
+                           f"{ev['kind']} {json.dumps(old, sort_keys=True)}, read from {prov.get('source')})")
     return out
 
 

@@ -207,7 +207,7 @@ in `intake_log`, in the same SQLite transaction as that message's drafts.
   `.msg` PR_INTERNET_MESSAGE_ID or its transport headers) when it looks like
   a real one, so a `.eml` and a `.msg` export of one mail match (the domain
   part compared case-insensitively). Without a reliable Message-ID: a SHA-256
-  over sender address, the sending moment (UTC, to the minute), subject, body
+  over sender address, the sending moment (UTC, to the second), subject, body
   (whitespace-normalised) and each attachment's name and byte digest. The file
   name and path are never part of it, so renaming, moving or a restart change
   nothing.
@@ -217,7 +217,16 @@ in `intake_log`, in the same SQLite transaction as that message's drafts.
   Message-ID may not match, because the exporters render the body differently.
   The second export then has the same sender, subject and sending minute as a
   mail already read, so it is held for a human to link ("near duplicate") —
-  it never drafts again, even after the first was approved or rejected.
+  it never drafts again, even after the first was approved or rejected. The
+  same holds for an export *with* a Message-ID of a mail first read without
+  one, and for two ID-less mails seconds apart with one text. Two mails whose
+  sending seconds differ *and* whose facts differ are two messages.
+- **A hold is sticky.** Reading a held mail again returns the hold (counted),
+  never a draft, until a person decides:
+  `python3 -m metis.cli release <key> --as new` (read it as its own message on
+  the next import) or `--as same` (file it as the mail already read).
+  `inbox --outcome held` lists them with their keys; `--outcome human` lists
+  everything waiting on a person, holds included.
 - **Already drafted or ignored:** reading it again returns the first result
   (same event ids with their *current* states) and writes nothing. An
   approved, rejected or undone draft stays that way; a re-read never reopens it.
@@ -229,13 +238,21 @@ in `intake_log`, in the same SQLite transaction as that message's drafts.
   same line, the new draft says so in its provenance.
 - **A Message-ID reused** by a mail with a different sender or subject goes to
   a human as a conflict. So does the same Message-ID with *different business
-  facts* (it was "ready", now it says "shipped 24/09"): the conflict gets its
-  own ledger row (`inbox --outcome human` lists it) and nothing is written. The
-  same facts in another rendering (`.eml` vs `.msg`) are the same message.
-- **Upgrading an older database:** events written before message keys existed
-  carry none. A mail whose draft would repeat one of them on the same line
-  (same kind and payload, or read from the same file) is held for a human to
-  link, so a decision made before the upgrade never comes back as a new draft.
+  facts* — type, refs, date, batches, quantity, line, and the item rows of any
+  attached document ("ready" became "shipped 24/09"; qty 8 became 80; the
+  packing slip names another item). Each conflict gets its own ledger row
+  (`<key>#conflict:…` / `<key>#reuse:…`) and nothing is written; replaying the
+  first mail still answers as the first mail. The same facts in another
+  rendering (`.eml` vs `.msg`) are the same message.
+- **Upgrading an older database:** a ledger written by an earlier version is
+  found under the key that version used (the Message-ID as written; the
+  date- and minute-era content digests). A ledger row with no recorded facts
+  whose mail now reads differently is held (it cannot be compared). Events
+  written before message keys existed carry none: a mail whose draft would
+  repeat one on the same line — same kind and an equivalent payload (an old
+  `shipped {promised_date}` equals `shipped {etd}`), or any earlier ready /
+  shipped / booked step — is held for a human to link. A file name is never
+  evidence: a new confirmation exported under an old file name drafts.
 - **Concurrency and crashes:** each import holds the database write lock
   (`BEGIN IMMEDIATE`) from the "seen it?" check to the last draft, so
   parallel imports serialise. A crash rolls back the drafts and the ledger
@@ -317,3 +334,36 @@ wrong date or dropped a PO:
 - Samples: `samples/mail_forwarder_delay_notice.eml` and
   `samples/mail_long_thread_kestrel.eml` (fictional; regenerate with
   `tests/build_samples.py`).
+
+## Round 3: draft only from sentences read safely (added 2026-12-06)
+
+After two acceptance rounds in which each fixed phrasing was followed by a new
+one, the reader stops trying to interpret risky sentences at all:
+
+- **The fact-sentence gate** (`extract._gate`). A sentence in the subject or
+  newest message that states a fact (a PO, a date, ready / shipped / ETA /
+  confirmed …) *and* carries a word that can turn it around — not, never,
+  unknown, TBC, to be advised, pending, previous, former, withdrawn, if,
+  unless, subject to … — sends the whole mail to a human with that sentence
+  quoted. No value is proposed. Courtesy lines ("do not hesitate to contact
+  us if …") are ignored; an order acknowledgement's T&C are never scanned.
+- **Quoted lines are not evidence.** `>` lines supply no PO, quantity or date
+  (supplier and forwarder mail alike).
+- **Order lists.** A labelled order code that is not one of the supplier's
+  POs ("PO#QZ-91") stops the mail; a batch offered to "PO A or PO B" is
+  unassigned like "either … or"; "at either gate" is not about orders.
+- **Roles.** "ready to be loaded and shipped" is ready; "shipped. ETA 24/09"
+  gives no ship date and goes to a human; "Your RDD = …", "Buyer's requested
+  ETA (RDD) = …" are buyer dates; "for delivery 2026-09-24" is a date, never
+  batch number 2026.
+- **Documents.** An invoice title below a letterhead (line 4 or 5) still wins
+  over a "confirmation" file name. A payment clause on the delivery-date line
+  ("Delivery date: 24/09/2026 Payment terms: net 30") is cut from its label
+  on; the delivery date stays.
+- **Delay notices, clause by clause.** "Previous destination ETA: 02 Nov;
+  revised destination ETA: 09 Nov" → 09 Nov. A revised / current value
+  replaces plain and leg values; a revised value still pending (TBC, not yet
+  confirmed, 待定) blocks; a destination ETA whose value can't be read blocks.
+  Every destination-port declaration counts, including "Port of discharge
+  Cinder Reach" (no colon) and "Ember Quay / Cinder Reach" in one field.
+

@@ -312,7 +312,9 @@ class Store:
 
     def intake_records(self, outcome=None):
         q, args = "SELECT * FROM intake_log", []
-        if outcome:
+        if outcome == "human":
+            q += " WHERE outcome IN ('human','held')"      # both wait on a person
+        elif outcome:
             q += " WHERE outcome=?"; args.append(outcome)
         q += " ORDER BY first_seen, rowid"
         out = []
@@ -340,6 +342,13 @@ class Store:
                 "last_source=?, last_seen=?, facts=? WHERE msg_key=?",
                 (rec["outcome"], rec.get("reason"), json.dumps(rec.get("event_ids") or []),
                  rec.get("source"), now, rec.get("facts"), rec["msg_key"]))
+
+    def release_intake(self, msg_key, outcome, reason, now):
+        """A human decided a held mail: 'human' = read it again as its own
+        message on the next import; 'ignored' = it was the mail already read."""
+        self.db.execute("UPDATE intake_log SET outcome=?, reason=?, last_seen=? WHERE msg_key=? AND outcome='held'",
+                        (outcome, reason, now, msg_key))
+        return self.db.execute("SELECT changes()").fetchone()[0]
 
     def touch_intake(self, msg_key, source, now):
         """A duplicate reading: count it, change nothing else."""

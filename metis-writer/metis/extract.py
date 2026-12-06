@@ -52,7 +52,8 @@ _NEUTRAL = [
      " apology "),
     (r"(?:sorry|apolog\w*)\s+for\s+the\s+(?:late|slow|delayed)\s+(?:reply|response|answer)", " apology "),
     # "ready for dispatch", "ready to ship", "ready to be shipped / dispatched / collected"
-    (r"ready\s+(?:for|to)\s+(?:be\s+)?(?:dispatch(?:ed)?|despatch(?:ed)?|ship(?:ped|ping)?|sent|collected|picked\s+up)\b",
+    (r"ready\s+(?:for|to)\s+(?:be\s+)?(?:(?:load(?:ed)?|pack(?:ed)?|label(?:l?ed)?|palleti[sz]ed|picked)\s+(?:and|&)\s+)?"
+     r"(?:dispatch(?:ed)?|despatch(?:ed)?|ship(?:ped|ping)?|sent|collected|picked\s+up)\b",
      " ready for collection "),
     (r"packed\s+and\s+ready\b", " ready for collection "),
 ]
@@ -62,8 +63,9 @@ LEAD_TIME = re.compile(r"\b(?:standard|usual|normal|quoted|current)?\s*lead[\s-]
 # supplier promise, and "RDD-19/10" is not an item code. The year is often
 # missing; then the date is kept raw, never completed by guessing.
 REQUESTED = re.compile(
-    r"\b(?:RDD|requested\s+(?:delivery\s+)?date|requested\s+by|your\s+required\s+date|required\s+by)"
-    r"\s*[-:#]?\s*(\d{4}[/.\-]\d{1,2}[/.\-]\d{1,2}|\d{1,2}[/.\-]\d{1,2}(?:[/.\-]\d{2,4})?)(?![/.\-]?\d)", re.I)
+    r"\b(?:(?:buyer'?s?\s+)?requested\s+(?:delivery\s+|arrival\s+)?(?:date|ETA)(?:\s*\(\s*RDD\s*\))?(?:\s+(?:was|is))?"
+    r"|RDD|requested\s+by|your\s+required\s+date|required\s+by)"
+    r"\s*[-:#=]?\s*(\d{4}[/.\-]\d{1,2}[/.\-]\d{1,2}|\d{1,2}[/.\-]\d{1,2}(?:[/.\-]\d{2,4})?)(?![/.\-]?\d)", re.I)
 # word-bounded: "avoid storage charges" is not a "void", and a cancellation
 # CLAUSE in our own PO's T&C no longer reaches here at all (see documents.py)
 CANCEL_HINTS = [r"\bcancel", r"\bwithdr[ae]w", r"\bdo not ship", r"\bdo not dispatch",
@@ -142,18 +144,24 @@ def _all_text(email, docs=None):
     COCs and our own PO are typed documents (documents.py) — they are parsed
     and cross-checked, never scanned for type, dates or refs like body text."""
     parts = [("subject", email.get("subject", "")),
-             ("body", _strip_signature(_latest_message(email.get("body", ""))))]
+             # ">" quoted lines are earlier messages: no ref, qty or date of this one (round 3)
+             ("body", _strip_signature(_unquoted(_latest_message(email.get("body", "")))))]
     for att, doc in zip(email.get("attachments", []), docs or []):
         if doc["kind"] == documents.ORDER_ACK:
-            # an acknowledgement's payment / invoice dates are terms, not a delivery promise
-            text = "\n".join(l for l in (att.get("text") or "").splitlines() if not _DOC_DATE_ROW.search(l))
+            # an acknowledgement's payment / invoice dates are terms, not a delivery promise.
+            # Only the words from the payment label on go: "Delivery date: 24/09/2026
+            # Payment terms: net 30" keeps its delivery date (round 3).
+            text = "\n".join(l[:m.start()] if (m := _DOC_DATE_ROW.search(l)) else l
+                             for l in (att.get("text") or "").splitlines())
             parts.append((f"attachment:{att.get('filename', '?')}", text))
     return parts
 
 
-_DOC_DATE_ROW = re.compile(r"\b(?:payment\s+(?:due|terms|date)|due\s+date|invoice\s+date|amount\s+due|payable)\b", re.I)
+_DOC_DATE_ROW = re.compile(r"\b(?:payment\s+(?:due|terms|date|by)|due\s+date|invoice\s+date|amount\s+due|payable"
+                           r"|pay\s+(?:by|before|on))\b", re.I)
 # a PO marker followed by digits; checked against the refs actually read (round 2)
-_PO_MARK = re.compile(r"(?:\bP\.?\s?O(?![a-z])\.?|\bpurchase\s+order\b)\s*(?:no\.?|number|nr\.?|ref\.?)?\s*[-#:_]?\s*(\d[\d\-]{2,})", re.I)
+_PO_MARK = re.compile(r"(?:\bP\.?\s?O(?![a-z])\.?|\bpurchase\s+order\b)\s*(?:no\.?|number|nr\.?|ref\.?)?\s*[-#:_]?\s*"
+                      r"((?:[A-Z]{1,4}[-/]?)?\d[\d\-/]{1,})", re.I)
 
 
 def _unread_po_marks(ex, parts):
@@ -166,6 +174,43 @@ def _unread_po_marks(ex, parts):
             if digits not in read:
                 ex.flag(f"{where} names PO \"{m.group(0).strip()}\", which could not be read as a PO "
                         f"of this supplier — a human checks which orders the mail is about")
+                return
+
+
+# ---- the fact-sentence gate (acceptance round 3) ----
+# A sentence that states a fact (a ref, a date, ready / shipped / ETA / confirmed …)
+# AND carries a word that can turn it around — a negation, a condition, an old or
+# a not-yet-known value — is not read: the whole mail goes to a human with that
+# sentence, and no value is proposed. Reading such sentences correctly is not
+# attempted on purpose: each new phrasing would be one more rule to get wrong.
+_FACT_WORD = re.compile(r"\b(?:ready|ship\w*|dispatch\w*|despatch\w*|deliver\w*|eta|etd|collect\w*|confirm\w*"
+                        r"|arriv\w*|available|depart\w*|sail\w*)\b|\d{1,4}[/.\-]\d{1,2}[/.\-]\d{2,4}", re.I)
+_RISKY = re.compile(r"\bnot\b|n't\b|\bnever\b|\bno\s+longer\b|\bno\s+(?:eta|etd|date|confirmation)\b|\bunable\b"
+                    r"|\bcannot\b|\bunknown\b|\btb[acd]\b|\bto\s+be\s+(?:advised|confirmed|determined)\b|\bpending\b"
+                    r"|\bunconfirmed\b|\bwithdrawn\b|\bsuperseded\b|\bvoid\b|\bprevious(?:ly)?\b|\bformer(?:ly)?\b"
+                    r"|\bif\b|\bunless\b|\bsubject\s+to\b|\bprovided\s+that\b|\bmaybe\b|\bpossibly\b|\bhopefully\b"
+                    r"|\btentative\w*|待定|未定|未确认", re.I)
+# courtesy phrases that carry those words without changing any fact
+_COURTESY = re.compile(r"\b(?:please\s+)?(?:do\s+not|don't)\s+hesitate\b[^.]*|\b(?:let\s+(?:me|us)\s+know|contact\s+(?:me|us))"
+                       r"\s+if\b[^.]*|\bif\s+you\s+(?:have|need)\s+any\b[^.]*|\bif\s+(?:any|there\s+are\s+any)\s+"
+                       r"(?:questions|issues)\b[^.]*", re.I)
+
+
+# a forwarder's "ETA TBA" is read by _labelled_dates (no ETA, nothing borrowed): not a risk there
+_LABEL_TBA = re.compile(r"\b(?:ETA|ETD)\s*[:\-]?\s*(?:is\s+)?(?:tba|tbc|to\s+be\s+(?:advised|confirmed))\b", re.I)
+
+
+def _gate(ex, parts, prof, forwarder=False):
+    """Flag the first fact sentence of the newest message that carries a risky word."""
+    for where, text in parts[:2]:                    # subject + newest body; not attachments' T&C
+        for sent in _sentences([(where, text)]):
+            plain = _COURTESY.sub(" ", sent)
+            if forwarder:
+                plain = _LABEL_TBA.sub(" ", plain)
+            m = _RISKY.search(plain)
+            if m and (_FACT_WORD.search(plain) or (prof and documents.find_refs(plain, prof))):
+                ex.flag(f"\"{sent.strip()[:140]}\" says \"{m.group(0)}\" — a negated, conditional, old or "
+                        f"not-yet-known statement is not read as a fact; a human reads it; nothing proposed")
                 return
 
 
@@ -277,16 +322,18 @@ def _requested_dates(ex, where, text, prof):
 
 # "Delivery# 20511", "Delivery No. 20512, 20513", "deliveries 20512 & 20513"
 # "Delivery-20511", "Delivery DN-20511" (round 2)
-_DELIVERY = re.compile(r"\bdeliver(?:y|ies)\s*(?:no\.?|number|ref\.?|#)?\s*[-:#]?\s*(?:DN[-\s]?)?(\d{4,8})\b", re.I)
+_DELIVERY = re.compile(r"\bdeliver(?:y|ies)\s*(?:no\.?|number|ref\.?|#)?\s*[-:#]?\s*(?:DN[-\s]?)?(\d{4,8})\b(?![-/.]\d)", re.I)
 _DELIVERY_MORE = re.compile(r"\s*(?:,|and|&|\+|/)\s*(?:deliver(?:y|ies)\s*(?:no\.?|number|#)?\s*[-:#]?\s*)?"
-                            r"(?:DN[-\s]?)?(\d{4,8})\b", re.I)
+                            r"(?:DN[-\s]?)?(\d{4,8})\b(?![-/.]\d)", re.I)
 # a delivery marker followed by something numeric: if _DELIVERY did not read it,
 # a batch number exists that we could not tie to anything — reported, not dropped
 # (an upper-case prefix like "DNX/" only; "delivery in 2 weeks" or a date is not one)
 _DELIVERY_MARK = re.compile(r"\b[Dd]eliver(?:y|ies)\s*(?:[Nn][Oo]\.?|[Nn]umber|[Rr]ef\.?|#)?\s*[-:#]?\s*"
-                            r"(?:[A-Z]{1,4}[-/.\s]?)?\d{4,}(?![\d/.\-]?\d)")
+                            r"(?:[A-Z]{1,4}[-/.\s]?)?\d{4,}(?![\d/.\-]?\d)(?!-\d)")
 # "under either PO A or PO B", "please verify which order": offered to two POs, owned by neither
-_EITHER = re.compile(r"\beither\b|\bverify\s+which\b|\bnot\s+sure\s+which\b|\bwhich\s+(?:po|order)\b", re.I)
+# ("at either gate" is not about orders; "PO A or PO B" is, with or without "either")
+_EITHER = re.compile(r"\beither\b(?=[^.\n]{0,40}?\b(?:p\.?o|order|purchase)(?![a-z]))|\bverify\s+which\b|\bnot\s+sure\s+which\b"
+                     r"|\bwhich\s+(?:po|order)\b|\b(?:p\.?o\.?|order)\s*[-#:_]?\s*\d+\s+or\s+(?:p\.?o|order|\d)", re.I)
 
 
 def _deliveries(ex, parts, prof):
@@ -499,6 +546,7 @@ def extract(email):
     if ex.refs:
         _deliveries(ex, parts, prof)
     _unread_po_marks(ex, parts)
+    _gate(ex, parts, prof)
     for d in docs:
         if d.get("kind_conflict"):
             c = d["kind_conflict"]
@@ -513,10 +561,11 @@ def extract(email):
         text = _requested_dates(ex, where, _unquoted(text or ""), prof)
         if LEAD_TIME.search(text):
             ex.lead_time_only = True
-        for tok in re.findall(r"\d{1,4}[/.\-]\d{1,2}[/.\-]\d{2,4}", text or ""):
+        for tm in re.finditer(r"\d{1,4}[/.\-]\d{1,2}[/.\-]\d{2,4}", text or ""):
+            tok = tm.group(0)
             r = parse_token(tok, prof["date_format"])
             if r:
-                parsed.append((r[0], where, tok, r[1]))
+                parsed.append((r[0], where, tok, r[1], text[max(0, tm.start() - 40):tm.start()]))
     if parsed:
         isos = {p[0] for p in parsed}
         ex.promised_date = parsed[0][0]
@@ -529,6 +578,11 @@ def extract(email):
             ex.flag(f"ambiguous date format ({parsed[0][2]}) — could be D/M or M/D")
         else:
             ex.confidence["date"] = 0.9
+        # "shipped. ETA 24/09": the only date is an arrival, not the ship date (round 3)
+        if (ex.message_type == "shipment_notice"
+                and re.search(r"\b(?:eta|arriv\w*|deliver\w*|due)\b[^.\d]{0,24}$", parsed[0][4], re.I)):
+            ex.flag(f"says shipped, but the date it gives ({parsed[0][2]}) is an arrival / delivery date, "
+                    f"not the ship date — a human records it")
     else:
         ex.confidence["date"] = 0.0
     ex.lead_time_only = ex.lead_time_only and not parsed
@@ -584,7 +638,7 @@ _TBA = re.compile(r"^\s*[:#]?\s*(?:is\s+)?(?:tba|tbc|to\s+be\s+(?:advised|confir
 
 def _body_parts(email):
     return [("subject", email.get("subject", "")),
-            ("body", _strip_signature(_latest_message(email.get("body", ""))))]
+            ("body", _strip_signature(_unquoted(_latest_message(email.get("body", "")))))]
 
 
 def _read_any_date(tok, fmt):
@@ -687,6 +741,7 @@ def _extract_forwarder(email, fid, fprof):
         ex.evidence["ref"] = "subject/body (labelled)"
         ex.confidence["ref"] = 0.75
 
+    _gate(ex, parts, prof, forwarder=True)
     _labelled_dates(ex, text, fprof.get("date_format", "DMY"))
     if ex.transit.get("eta"):
         ex.evidence["eta"] = "subject/body (labelled)"

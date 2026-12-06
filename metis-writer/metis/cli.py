@@ -115,8 +115,12 @@ def cmd_intake(a):
         return
     if res["unmatched"]:
         print(f"\n  >> NOT WRITTEN — {res['reason']}")
-        print("     (nothing auto-commits; a human decides. It is listed in `inbox`;\n"
-              "      importing it again after fixing the data retries it.)\n")
+        if res.get("held"):
+            print(f"     (held: which message this is needs a person. Re-importing changes nothing until\n"
+                  f"      `metis release {res['intake']['msg_key']} --as new|same`.)\n")
+        else:
+            print("     (nothing auto-commits; a human decides. It is listed in `inbox`;\n"
+                  "      importing it again after fixing the data retries it.)\n")
         return
     for eid in res["proposals"]:
         ev = st.event(eid)
@@ -166,6 +170,19 @@ def cmd_undo(a):
     ln = st.undo(a.id, a.now)
     print(f"reversed #{a.id}.  {ln['line_id']} -> "
           f"status={ln['status']} promised={ln['promised_date']}")
+
+
+def cmd_release(a):
+    """A held mail (identity unclear) waits for a person: --as new reads it as its
+    own message on the next import; --as same files it as the mail already read."""
+    st = _store()
+    with st.transaction():
+        n = st.release_intake(a.key, "human" if a.as_ == "new" else "ignored",
+                              (f"released by a human as a new message: {a.note}" if a.as_ == "new" else
+                               f"linked by a human to the mail already read: {a.note}"), a.now)
+    if not n:
+        raise ValueError(f"no held mail with key {a.key} (see `metis inbox --outcome held`)")
+    print(f"released {a.key} as {a.as_}." + (" Import the file again to read it." if a.as_ == "new" else ""))
 
 
 def cmd_lines(a, st=None):
@@ -219,6 +236,8 @@ def cmd_inbox(a):
             print(f"{'':27}drafts: " + ", ".join(f"#{i}" for i in r["event_ids"]))
         elif r["reason"]:
             print(f"{'':27}{r['reason']}")
+        if r["outcome"] == "held":
+            print(f"{'':27}key: {r['msg_key']}  (metis release <key> --as new|same)")
 
 
 def main(argv=None):
@@ -242,7 +261,12 @@ def main(argv=None):
     sub.add_parser("lines").set_defaults(fn=cmd_lines)
     sp = sub.add_parser("exceptions"); add_now(sp); sp.set_defaults(fn=cmd_exceptions)
     sp = sub.add_parser("log"); sp.add_argument("line_id"); sp.set_defaults(fn=cmd_log)
-    sp = sub.add_parser("inbox"); sp.add_argument("--outcome", choices=("drafted", "human", "ignored"))
+    sp = sub.add_parser("release", help="decide a held mail: a new message, or the same one")
+    sp.add_argument("key"); sp.add_argument("--as", dest="as_", choices=("new", "same"), required=True)
+    sp.add_argument("--note", default=""); add_now(sp); sp.set_defaults(fn=cmd_release)
+    sp = sub.add_parser("inbox")
+    sp.add_argument("--outcome", choices=("drafted", "human", "held", "ignored"),
+                    help="human = everything waiting on a person, held included")
     sp.set_defaults(fn=cmd_inbox)
 
     a = p.parse_args(argv)

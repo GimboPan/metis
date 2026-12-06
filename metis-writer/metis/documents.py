@@ -52,11 +52,21 @@ _HEADER_KINDS = [
 
 
 def _title_kind(text):
-    """The kind a document's own TITLE (its first few non-empty lines) states, or None."""
-    head = "\n".join([l for l in (text or "").splitlines() if l.strip()][:3])
+    """The kind a document's own TITLE states, or None. The title is in the first
+    three non-empty lines, or is a line of its own (just the title, upper-case or
+    alone) among the first eight: letterheads push "COMMERCIAL INVOICE" down to
+    line 4 or 5 (round 3)."""
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()][:8]
+    head = "\n".join(lines[:3])
     hits = [(m.start(), kind) for kind, pat in _HEADER_KINDS
             for m in [re.search(pat, head, re.I)] if m]
-    return min(hits)[1] if hits else None
+    if hits:
+        return min(hits)[1]
+    for l in lines[3:]:
+        for kind, pat in _HEADER_KINDS:
+            if re.fullmatch(r"(?:" + pat + r")(?:\s*(?:no\.?|#)?\s*[-:#]?\s*[A-Z0-9-]*)?", l, re.I) and (l.isupper() or len(l) < 40):
+                return kind
+    return None
 
 
 def classify_detail(att):
@@ -275,10 +285,17 @@ def _coc(att, text, prof):
 _PORT = r"([A-Z][A-Za-z.'\-]*(?:[ \t][A-Z][A-Za-z.'\-]*){0,3})"
 _DEST = re.compile(r"\b(?:port\s+of\s+discharge|discharge\s+port|final\s+destination|destination(?:\s+port)?|POD)\b"
                    r"(?:\s*\(POD\))?\s*[:=\-]\s*" + _PORT, re.I)
+# "Port of discharge Cinder Reach": the same label with no separator (round 3)
+_DEST_BARE = re.compile(r"\b(?:port\s+of\s+discharge|discharge\s+port)\b[ \t]+(?!ETA\b|ETD\b|is\b|was\b)" + _PORT, re.I)
+# "Ember Quay / Cinder Reach", "Ember Quay or Cinder Reach": a second port in the same field
+_PORT_MORE = re.compile(r"\s*(?:/|&|,|\bor\b|\band\b)\s*" + _PORT, re.I)
 # a destination label we could see but not read ("POD Ember Quay" with no separator)
 _DEST_WORD = re.compile(r"\b(?:port\s+of\s+discharge|discharge\s+port|final\s+destination|POD)\b", re.I)
 # "Destination ETA: TBC", "Revised destination ETA: TBA", "ETA to be advised": not known yet
-_PENDING = re.compile(r"^\s*[:\-=]?\s*(?:is\s+)?(?:tba|tbc|tbd|to\s+be\s+(?:advised|confirmed|determined)|pending|unknown)\b", re.I)
+_PENDING = re.compile(r"^\s*[:\-=]?\s*(?:is\s+)?(?:still\s+)?(?:tba|tbc|tbd|to\s+be\s+(?:advised|confirmed|determined)|pending|unknown"
+                      r"|not\s+(?:yet\s+)?(?:confirmed|known|available|advised|fixed)|unconfirmed|待定|待确认|未定|未确认|待通知)", re.I)
+# a value that replaces the earlier ones on the notice
+_NEW_LABEL = re.compile(r"\b(?:revised|updated|current|new|latest|amended)\b", re.I)
 # a value that is history, not the current one
 _OLD_LABEL = re.compile(r"\b(?:previous|prior|old|original|former|superseded)\b", re.I)
 _LEG = re.compile(_PORT + r"\s*(?:->|→|=>|\bto\b)\s*" + _PORT, re.I)
@@ -298,12 +315,19 @@ def _schedule(att, text, prof):
     `problem` says why a human must read it. Dates are never guessed: a D/M vs
     M/D token stays raw (read_date)."""
     dests = []
-    for m in _DEST.finditer(text):
-        port = m.group(1).strip()
+    def add(port):
+        port = port.strip()
         if not any(_same_port(port, d) for d in dests):
             dests.append(port)
+    for rx in (_DEST, _DEST_BARE):
+        for m in rx.finditer(text):
+            add(m.group(1))
+            end = m.end()
+            while (more := _PORT_MORE.match(text, end)) and "\n" not in text[end:more.end()]:
+                add(more.group(1))
+                end = more.end()
     dest = dests[0] if len(dests) == 1 else None
-    legs, cands, pending, unread_dest = [], [], [], []
+    legs, cands, pending, unread_dest, unread_eta = [], [], [], [], []
     if not dests:
         unread_dest = [l.strip() for l in text.splitlines() if _DEST_WORD.search(l)]
     for n, raw in enumerate(text.splitlines(), 1):
@@ -318,24 +342,30 @@ def _schedule(att, text, prof):
                     "line_no": n, "line": raw.strip()}
             legs.append(item)
             if dest and item["eta"] and _same_port(item["to"], dest):
-                cands.append((item["eta"], n, raw.strip()))
+                cands.append((item["eta"], n, raw.strip(), False))
             continue
         # "Destination ETA: 3 Oct 2026" / "ETA Ember Quay: 3 Oct 2026". The date must
         # follow the label directly: "Destination ETA: TBC. Next review: 12 Nov" has none.
-        label = re.search(r"\b(?:destination|final|POD)\s+ETA\b", line, re.I)
-        if not label and dest:
-            label = re.search(r"\bETA\s+(?:at\s+)?" + re.escape(dest) + r"\b", line, re.I)
-        if not label:
-            continue
-        if _OLD_LABEL.search(line[:label.start()]):
-            continue                                   # "Previous destination ETA: …" is history
-        rest = line[label.end():]
-        if _PENDING.match(rest):
-            pending.append((n, raw.strip()))
-            continue
-        lab = re.match(r"\s*[:\-=]?\s*(" + DATE_TOKEN + ")", rest, re.I)
-        if lab:
-            cands.append((read_date(lab.group(1)), n, raw.strip()))
+        # One line may hold several clauses ("Previous destination ETA: 02 Nov;
+        # revised destination ETA: TBC"): each is read on its own (round 3).
+        for clause in re.split(r";|\s\|\s", line):
+            label = re.search(r"\b(?:destination|final|POD)\s+ETA\b", clause, re.I)
+            if not label and dest:
+                label = re.search(r"\bETA\s+(?:at\s+)?" + re.escape(dest) + r"\b", clause, re.I)
+            if not label:
+                continue
+            if _OLD_LABEL.search(clause[:label.start()]):
+                continue                               # "Previous destination ETA: …" is history
+            new = bool(_NEW_LABEL.search(clause[:label.start()]))
+            rest = clause[label.end():]
+            if _PENDING.match(rest):
+                pending.append((n, raw.strip(), new))
+                continue
+            lab = re.match(r"\s*[:\-=]?\s*(?:is\s+(?:now\s+)?)?(" + DATE_TOKEN + ")", rest, re.I)
+            if lab:
+                cands.append((read_date(lab.group(1)), n, raw.strip(), new))
+            else:
+                unread_eta.append((n, raw.strip()))
     fields = {"po_refs": doc_po_refs(text, prof) if prof else [], "destination": dest, "destinations": dests,
               "legs": legs, "destination_eta": None, "problem": None}
     if len(dests) > 1:
@@ -346,20 +376,29 @@ def _schedule(att, text, prof):
                              "so no leg's ETA can be taken as ours")
     elif not dest:
         fields["problem"] = "the notice states no destination port, so no leg's ETA can be taken as ours"
-    elif pending:
-        n, raw = pending[0]
+    elif unread_eta:
+        n, raw = unread_eta[0]
+        fields["problem"] = (f"a destination ETA is stated but its value could not be read (line {n}: "
+                             f"\"{raw[:80]}\"); no other date is taken in its place")
+    elif any(p[2] for p in pending) or (pending and not any(c[3] for c in cands)):
+        # a revised value still pending, or a pending value nothing revised replaces
+        n, raw, _ = next((p for p in pending if p[2]), pending[0])
         fields["problem"] = (f"the destination ETA is not known yet (line {n}: \"{raw[:80]}\"); "
                              "no other date in the notice is taken in its place")
     elif not cands:
         fields["problem"] = f"no ETA at the destination ({dest}) could be found"
-    elif any(c[0]["iso"] is None for c in cands):
+    if fields["problem"]:
+        return fields
+    if any(c[3] for c in cands):
+        cands = [c for c in cands if c[3]]       # "Revised destination ETA" replaces the rest
+    if any(c[0]["iso"] is None for c in cands):
         bad = next(c for c in cands if c[0]["iso"] is None)
         fields["problem"] = f"destination ETA '{bad[0]['raw']}' (line {bad[1]}) could be D/M or M/D"
     elif len({c[0]["iso"] for c in cands}) > 1:
         fields["problem"] = ("the notice gives different destination ETAs: "
                              + ", ".join(f"{c[0]['raw']} (line {c[1]})" for c in cands))
     else:
-        eta, n, raw = cands[0]
+        eta, n, raw, _ = cands[0]
         fields["destination_eta"] = {"iso": eta["iso"], "raw": eta["raw"], "line_no": n, "line": raw}
     return fields
 

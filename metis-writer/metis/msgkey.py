@@ -15,7 +15,7 @@ Strategy, in order:
 
 2. **No reliable Message-ID** (drafts, some exports, the demo text format):
    a content digest. Key = ``sha:<sha256>`` over sender address, the sending
-   moment (UTC, to the minute — two mails on one day are two mails), subject,
+   moment (UTC, to the second — two mails a minute apart are two mails), subject,
    body (whitespace-normalised) and every attachment's name + byte digest.
    Consequences, stated plainly:
      - a byte-identical resend with no Message-ID and no date is treated as the
@@ -24,11 +24,12 @@ Strategy, in order:
      - the same mail exported as .eml AND .msg without a Message-ID may not
        match, because the two exporters render the body differently. intake
        then sees a mail with the same sender, subject and sending minute as
-       one already read, and hands it to a human to link instead of drafting
-       again ("near duplicate").
+       one already read, and holds it for a human instead of drafting again
+       ("near duplicate"); the hold stays until a person releases it.
 
 A Message-ID that comes back with DIFFERENT business content (the facts the
-extractor read: type, refs, dates, batches) is a conflict, not a duplicate:
+extractor read: type, refs, dates, batches, quantity, line, document item
+rows) is a conflict, not a duplicate:
 it is recorded for a human and nothing is written. The same facts in a
 different rendering (.eml vs .msg) are the same message.
 
@@ -63,9 +64,10 @@ def _ws(s):
     return re.sub(r"\s+", " ", s or "").strip()
 
 
-def content_digest(email):
+def content_digest(email, moment=None):
     h = hashlib.sha256()
-    for part in (sender_address(email.get("sender")), email.get("sent") or email.get("date") or "",
+    moment = (email.get("sent") or email.get("date") or "") if moment is None else moment
+    for part in (sender_address(email.get("sender")), moment,
                  _ws(email.get("subject")), _ws(email.get("body"))):
         h.update(part.encode("utf-8", "replace") + b"\x00")
     atts = sorted((a.get("filename") or "").lower() + ":" +
@@ -83,6 +85,28 @@ def key_for(email):
     if mid:
         return "mid:" + mid, "message-id", digest
     return "sha:" + digest, "content", digest
+
+
+def digest_forms(email):
+    """This mail's content digest as every version so far computed it: today's
+    (sending second), round 2's (sending minute), and the first ledger's (date).
+    A stored digest in this set means the same bytes."""
+    sent, date = email.get("sent") or "", email.get("date") or ""
+    out = {content_digest(email), content_digest(email, sent[:16] + ("Z" if len(sent) > 16 else "")),
+           content_digest(email, date)}
+    return out
+
+
+def legacy_keys(email):
+    """Keys an earlier version gave this mail: Message-ID with the domain as
+    written (before domains were case-folded), and the content digests above."""
+    out = []
+    raw = str(email.get("message_id") or "").strip().strip("<>").strip()
+    if raw and _MID.match(raw):
+        out.append("mid:" + raw)
+    elif not normalise_message_id(email.get("message_id")):
+        out += ["sha:" + d for d in sorted(digest_forms(email))]
+    return out
 
 
 def identity(email):
