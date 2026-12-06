@@ -73,3 +73,39 @@ test('RDD-19/10 is the buyer\'s requested date: not an item, not a promise, year
  const only=await intake('Subject: RE: PO-26045\nPO-26045: HX-IR41 qty 400, RDD-19/10.');
  assert.equal(only.x.lines[0].arrival_date,null);assert.equal(only.r.autoCount,0);assert.equal(only.changed,false);
 });
+
+// Round 2 (Codex acceptance 2026-12-06): counter-examples that wrote a wrong order line.
+test('"P.O. No." is a PO too: a second PO is never dropped and its ETA never lands on the first',async()=>{
+ const {r,x,changed}=await intake('Subject: Fixture note\nDelivery# 83140 for PO#26045, Delivery# 83141 and 83142 for P.O. No. 26047.\nHX-IR41 qty 400 ETA 2026-06-21.');
+ assert.deepEqual(x.po_refs,['PO-26045','PO-26047']);
+ assert.deepEqual(x.deliveries,{'PO-26045':['83140'],'PO-26047':['83141','83142']});
+ assert.equal(r.autoCount,0);assert.equal(changed,false);
+});
+test('a PO marker that cannot be read sends the whole message to a human',async()=>{
+ const {r,x,changed}=await intake('Subject: Fixture note\nPO-26045 HX-IR41 qty 400 ETA 2026-06-21. Balance on P.O. ref to follow.');
+ assert(x.issues.some(i=>/A PO reference could not be read/.test(i)));
+ assert.equal(r.autoCount,0);assert.equal(changed,false);
+ const intro=await intake('Subject: Fixture note\nPurchase Order PO-26045: HX-IR41 qty 400 ETA 2026-06-30.');
+ assert(!intro.x.issues.some(i=>/could not be read/.test(i)));     // "Purchase Order PO-…" is one reference
+});
+test('"ready to be shipped on" is a ready date, never a ship date — with or without an ETA',async()=>{
+ const {x,changed}=await intake('Subject: Fixture note\nPO-26045 HX-IR41 qty 400 is ready to be shipped on 2026-07-11.');
+ assert.deepEqual(x.lines.map(l=>[l.ready_date,l.ship_date]),[['2026-07-11',null]]);assert.equal(changed,false);
+ const eta=await intake('Subject: Fixture note\nPO-26045 HX-IR41 qty 400 is ready to be shipped on 2026-06-20, ETA 2026-06-30.');
+ assert.deepEqual(eta.x.lines.map(l=>[l.ready_date,l.ship_date,l.arrival_date]),[['2026-06-20',null,'2026-06-30']]);
+ assert.equal(q.get('SELECT ship_date FROM po_lines WHERE id=4').ship_date,null);
+});
+test('a delivery offered to "either PO A or PO B" stays unassigned',async()=>{
+ const {x,changed}=await intake('Subject: Fixture note\nDelivery# 83140 is ready for collection under either PO#26045 or Po_26047. Please verify which order.');
+ assert.deepEqual(x.deliveries,{'PO-26045':[],'PO-26047':[]});assert.deepEqual(x.unassigned_deliveries,['83140']);
+ assert(x.issues.some(i=>/83140 is offered to more than one PO/.test(i)));assert.equal(changed,false);
+});
+test('"Delivery-83140" and "Delivery DN-83140" keep their batch numbers; an unreadable one is reported',async()=>{
+ for(const t of ['Delivery-83140 for PO:26045 is ready.\nDelivery-83141 and 83142 for Po_26047 are ready.',
+                 'Delivery DN-83140 for PO:26045 is ready.\nDelivery DN-83141 and DN-83142 for Po_26047 are ready.']){
+  const {x}=await intake('Subject: Fixture note\n'+t);
+  assert.deepEqual(x.deliveries,{'PO-26045':['83140'],'PO-26047':['83141','83142']});
+ }
+ const odd=await intake('Subject: Fixture note\nDelivery DNX/83140 for PO:26045 is ready.\nDelivery 83141 for Po_26047 is ready.');
+ assert(odd.x.issues.some(i=>/delivery number could not be read/.test(i)));
+});
