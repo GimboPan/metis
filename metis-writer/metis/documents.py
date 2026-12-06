@@ -51,6 +51,25 @@ _HEADER_KINDS = [
 ]
 
 
+def _title_kind(text):
+    """The kind a document's own TITLE (its first few non-empty lines) states, or None."""
+    head = "\n".join([l for l in (text or "").splitlines() if l.strip()][:3])
+    hits = [(m.start(), kind) for kind, pat in _HEADER_KINDS
+            for m in [re.search(pat, head, re.I)] if m]
+    return min(hits)[1] if hits else None
+
+
+def classify_detail(att):
+    """(kind, conflict). A filename can lie ("confirmation-83140.pdf" holding a
+    COMMERCIAL INVOICE): when the document's own title names another kind, the
+    title wins and the disagreement is returned for a human (round 2)."""
+    kind = classify(att)
+    title = _title_kind(att.get("text"))
+    if title and title != kind:
+        return title, {"filename": kind, "title": title}
+    return kind, None
+
+
 def classify(att) -> str:
     name = (att.get("filename") or "").lower()
     for kind, pat in _FILENAME_KINDS:
@@ -70,6 +89,10 @@ def classify(att) -> str:
 _LIST_JOIN = re.compile(r"^\s*(?:,|/|&|\+|and|or)\s*$", re.I)
 
 
+# "P.O. No. 7409762", "Purchase Order Number 7409762": the label sits just before a bare ref
+_LABEL_BEFORE = re.compile(r"(?:\bP\.?\s?O(?![a-z])\.?|\bpurchase\s+order|\border)\s*(?:no\.?|number|nr\.?|ref\.?|#)?\s*[:#_\-]?\s*$", re.I)
+
+
 def find_refs(text, prof):
     """[(normalized ref, prefixed?)] in text, per the supplier's ref format."""
     ref_re = re.compile(prof["ref_regex"], re.I)
@@ -77,7 +100,7 @@ def find_refs(text, prof):
     text = text or ""
     for m in ref_re.finditer(text):
         r = m.group(0)
-        prefixed = bool(re.match(r"\s*(?:PO|ORDER)", r, re.I))
+        prefixed = bool(re.match(r"\s*(?:PO|ORDER)", r, re.I)) or bool(_LABEL_BEFORE.search(text[max(0, m.start() - 30):m.start()]))
         if not prefixed and prev_prefixed and _LIST_JOIN.match(text[prev_end:m.start()]):
             prefixed = True
         norm = re.sub(r"\s+", "", r).upper()
@@ -250,8 +273,14 @@ def _coc(att, text, prof):
 
 
 _PORT = r"([A-Z][A-Za-z.'\-]*(?:[ \t][A-Z][A-Za-z.'\-]*){0,3})"
-_DEST = re.compile(r"\b(?:port\s+of\s+discharge|final\s+destination|destination(?:\s+port)?|POD)\b\s*[:\-]\s*"
-                   + _PORT, re.I)
+_DEST = re.compile(r"\b(?:port\s+of\s+discharge|discharge\s+port|final\s+destination|destination(?:\s+port)?|POD)\b"
+                   r"(?:\s*\(POD\))?\s*[:=\-]\s*" + _PORT, re.I)
+# a destination label we could see but not read ("POD Ember Quay" with no separator)
+_DEST_WORD = re.compile(r"\b(?:port\s+of\s+discharge|discharge\s+port|final\s+destination|POD)\b", re.I)
+# "Destination ETA: TBC", "Revised destination ETA: TBA", "ETA to be advised": not known yet
+_PENDING = re.compile(r"^\s*[:\-=]?\s*(?:is\s+)?(?:tba|tbc|tbd|to\s+be\s+(?:advised|confirmed|determined)|pending|unknown)\b", re.I)
+# a value that is history, not the current one
+_OLD_LABEL = re.compile(r"\b(?:previous|prior|old|original|former|superseded)\b", re.I)
 _LEG = re.compile(_PORT + r"\s*(?:->|→|=>|\bto\b)\s*" + _PORT, re.I)
 _OLD = re.compile(r"\((?:was|prev(?:iously)?|orig(?:inally)?|old)[^)]*\)|\b(?:was|previously|originally)\s+"
                   + DATE_TOKEN, re.I)
@@ -268,9 +297,15 @@ def _schedule(att, text, prof):
     destination_eta is set only when the document agrees with itself; else
     `problem` says why a human must read it. Dates are never guessed: a D/M vs
     M/D token stays raw (read_date)."""
-    dest_m = _DEST.search(text)
-    dest = dest_m.group(1).strip() if dest_m else None
-    legs, cands = [], []
+    dests = []
+    for m in _DEST.finditer(text):
+        port = m.group(1).strip()
+        if not any(_same_port(port, d) for d in dests):
+            dests.append(port)
+    dest = dests[0] if len(dests) == 1 else None
+    legs, cands, pending, unread_dest = [], [], [], []
+    if not dests:
+        unread_dest = [l.strip() for l in text.splitlines() if _DEST_WORD.search(l)]
     for n, raw in enumerate(text.splitlines(), 1):
         line = _OLD.sub(" ", raw)
         etd = re.search(r"\bETD\b\s*[:\-]?\s*(" + DATE_TOKEN + ")", line, re.I)
@@ -285,17 +320,36 @@ def _schedule(att, text, prof):
             if dest and item["eta"] and _same_port(item["to"], dest):
                 cands.append((item["eta"], n, raw.strip()))
             continue
-        # "Destination ETA: 3 Oct 2026" / "ETA Auckland: 3 Oct 2026"
-        lab = re.search(r"\b(?:destination|final|POD)\s+ETA\b[^\d]*?(" + DATE_TOKEN + ")", line, re.I)
-        if not lab and dest:
-            lab = re.search(r"\bETA\s+(?:at\s+)?" + re.escape(dest) + r"\b\s*[:\-]?\s*(" + DATE_TOKEN + ")",
-                            line, re.I)
+        # "Destination ETA: 3 Oct 2026" / "ETA Ember Quay: 3 Oct 2026". The date must
+        # follow the label directly: "Destination ETA: TBC. Next review: 12 Nov" has none.
+        label = re.search(r"\b(?:destination|final|POD)\s+ETA\b", line, re.I)
+        if not label and dest:
+            label = re.search(r"\bETA\s+(?:at\s+)?" + re.escape(dest) + r"\b", line, re.I)
+        if not label:
+            continue
+        if _OLD_LABEL.search(line[:label.start()]):
+            continue                                   # "Previous destination ETA: …" is history
+        rest = line[label.end():]
+        if _PENDING.match(rest):
+            pending.append((n, raw.strip()))
+            continue
+        lab = re.match(r"\s*[:\-=]?\s*(" + DATE_TOKEN + ")", rest, re.I)
         if lab:
             cands.append((read_date(lab.group(1)), n, raw.strip()))
-    fields = {"po_refs": doc_po_refs(text, prof) if prof else [], "destination": dest,
+    fields = {"po_refs": doc_po_refs(text, prof) if prof else [], "destination": dest, "destinations": dests,
               "legs": legs, "destination_eta": None, "problem": None}
-    if not dest:
+    if len(dests) > 1:
+        fields["problem"] = ("the notice names more than one destination port (" + ", ".join(dests)
+                             + "), so no ETA can be taken as ours")
+    elif not dest and unread_dest:
+        fields["problem"] = (f"the destination port could not be read (\"{unread_dest[0][:80]}\"), "
+                             "so no leg's ETA can be taken as ours")
+    elif not dest:
         fields["problem"] = "the notice states no destination port, so no leg's ETA can be taken as ours"
+    elif pending:
+        n, raw = pending[0]
+        fields["problem"] = (f"the destination ETA is not known yet (line {n}: \"{raw[:80]}\"); "
+                             "no other date in the notice is taken in its place")
     elif not cands:
         fields["problem"] = f"no ETA at the destination ({dest}) could be found"
     elif any(c[0]["iso"] is None for c in cands):
@@ -313,7 +367,7 @@ def _schedule(att, text, prof):
 def parse(att, prof=None):
     """One attachment -> {filename, kind, read, fields}. `read` is False when the
     attachment carried no text (binary we could not or did not read)."""
-    kind = classify(att)
+    kind, conflict = classify_detail(att)
     text = att.get("text") or ""
     fields = {}
     if text:
@@ -328,6 +382,8 @@ def parse(att, prof=None):
         elif kind in (ORDER_ACK, PURCHASE_ORDER):
             fields = {"po_refs": doc_po_refs(text, prof)}
     out = {"filename": att.get("filename"), "kind": kind, "read": bool(text), "fields": fields}
+    if conflict:
+        out["kind_conflict"] = conflict
     if att.get("read_note"):
         out["read_note"] = att["read_note"]
     return out

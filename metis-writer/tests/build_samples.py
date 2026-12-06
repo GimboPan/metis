@@ -253,12 +253,12 @@ def build_msg(message_id=None):
 
 DELAY_NOTICE_LINES = [
     "DELAY NOTICE  -  Pelican Freight (fictional)",
-    "Shipment AKL1234567   Your ref: PO 7408251",
+    "Shipment EMQ1234567   Your ref: PO 7408251",
     "Port of loading: Port Kestrel",
-    "Port of discharge: Auckland",
-    "Leg 1  Port Kestrel -> Singapore   ETD 02 Sep 2026   ETA 14 Sep 2026",
-    "Leg 2  Singapore -> Auckland   ETD 19 Sep 2026   ETA 06 Oct 2026 (was 28 Sep 2026)",
-    "Reason: connecting vessel omitted the Singapore call; cargo rolled to the next sailing.",
+    "Port of discharge: Ember Quay",
+    "Leg 1  Port Kestrel -> Cinder Reach   ETD 02 Sep 2026   ETA 14 Sep 2026",
+    "Leg 2  Cinder Reach -> Ember Quay   ETD 19 Sep 2026   ETA 06 Oct 2026 (was 28 Sep 2026)",
+    "Reason: connecting vessel omitted the Cinder Reach call; cargo rolled to the next sailing.",
 ]
 
 
@@ -268,11 +268,11 @@ def build_delay_notice_eml():
     m["From"] = "Ops <ops@pelican-freight.example>"
     m["To"] = "planning@buyer.example"
     m["Date"] = "Fri, 11 Sep 2026 08:00:00 +0000"
-    m["Message-ID"] = "<delay-AKL1234567.20260911@pelican-freight.example>"
+    m["Message-ID"] = "<delay-EMQ1234567.20260911@pelican-freight.example>"
     m["Subject"] = "Delay notice - your ref PO 7408251"
     m.set_content("Please see the attached delay notice for your shipment.\nYour ref: PO 7408251\n")
     m.add_attachment(minimal_pdf(DELAY_NOTICE_LINES), maintype="application", subtype="pdf",
-                     filename="delay-notice-AKL1234567.pdf")
+                     filename="delay-notice-EMQ1234567.pdf")
     return m.as_bytes(policy=SMTP)
 
 

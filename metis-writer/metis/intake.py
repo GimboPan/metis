@@ -172,6 +172,9 @@ def _run(store, email, now, source_name, msg_key):
     if kind == "ready_for_collection":
         # the booking clock starts at the stated ready date, else at receipt day
         payload = {"ready_date": ex.promised_date or now}
+    if kind == "shipped" and ex.party == "supplier":
+        # the supplier's "shipped on <date>" is a departure date, not a delivery promise
+        payload = {"etd": ex.promised_date} if ex.promised_date else {}
     if ex.party == "forwarder":
         payload = {k: v for k, v in ex.transit.items()
                    if k in ("etd", "eta") or (kind == "booked" and k in ("pickup_date", "booking_ref"))}

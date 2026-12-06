@@ -1035,7 +1035,7 @@ class IdempotentIntake(unittest.TestCase):
         mail = _kestrel("Orders 7408251 and 7409762 are ready for collection.")
         r1 = intake.run_intake(self.st, mail, NOW)
         a, b = r1["proposals"]
-        self.st.approve(a, "Gimbo", NOW)
+        self.st.approve(a, "fixture-reviewer", NOW)
         self.st.reject(b, "wrong", NOW)
         before = {ln["line_id"]: (ln["status"], ln["ready_date"]) for ln in self.st.lines()}
         r2 = intake.run_intake(self.st, mail, NOW)
@@ -1215,12 +1215,12 @@ PDF_OK = __import__("metis.mailreader", fromlist=["x"]).pdf_reader_available()
 
 DELAY_NOTICE = [
     "DELAY NOTICE  -  Pelican Freight (fictional)",
-    "Shipment AKL1234567   Your ref: PO 7408251",
+    "Shipment EMQ1234567   Your ref: PO 7408251",
     "Port of loading: Port Kestrel",
-    "Port of discharge: Auckland",
-    "Leg 1  Port Kestrel -> Singapore   ETD 02 Sep 2026   ETA 14 Sep 2026",
-    "Leg 2  Singapore -> Auckland   ETD 19 Sep 2026   ETA 06 Oct 2026 (was 28 Sep 2026)",
-    "Reason: connecting vessel omitted the Singapore call; cargo rolled to the next sailing.",
+    "Port of discharge: Ember Quay",
+    "Leg 1  Port Kestrel -> Cinder Reach   ETD 02 Sep 2026   ETA 14 Sep 2026",
+    "Leg 2  Cinder Reach -> Ember Quay   ETD 19 Sep 2026   ETA 06 Oct 2026 (was 28 Sep 2026)",
+    "Reason: connecting vessel omitted the Cinder Reach call; cargo rolled to the next sailing.",
 ]
 
 
@@ -1251,10 +1251,10 @@ class LongMailAndEvidence(unittest.TestCase):
     def _booked(self, lid="KES-7408251"):
         for kind, payload in (("ready_for_collection", {"ready_date": "2026-08-18"}),
                               ("booked", {"etd": "2026-09-02"})):
-            self.st.approve(self.st.propose(lid, kind, payload, {"source": "unit"}, NOW), "Gimbo", NOW)
+            self.st.approve(self.st.propose(lid, kind, payload, {"source": "unit"}, NOW), "fixture-reviewer", NOW)
 
     def _fwd_mail(self, pdf_lines, body="Please see the attached delay notice for your shipment.\n"
-                                         "Your ref: PO 7408251", name="delay-notice-AKL1234567.pdf"):
+                                         "Your ref: PO 7408251", name="delay-notice-EMQ1234567.pdf"):
         from email.message import EmailMessage
         from email.policy import SMTP
         sys.path.insert(0, HERE)
@@ -1281,18 +1281,18 @@ class LongMailAndEvidence(unittest.TestCase):
         ev = self.st.event(res["proposals"][0])
         self.assertEqual((ev["kind"], json.loads(ev["payload"])), ("transit_update", {"eta": "2026-10-06"}))
         prov = json.loads(ev["provenance"])
-        self.assertIn("delay-notice-AKL1234567.pdf line 6", prov["eta_source"])
-        self.assertIn("(destination Auckland)", prov["eta_source"])
+        self.assertIn("delay-notice-EMQ1234567.pdf line 6", prov["eta_source"])
+        self.assertIn("(destination Ember Quay)", prov["eta_source"])
         doc = next(d for d in prov["documents"] if d["kind"] == "transport_schedule")
         self.assertEqual([(l["to"], l["eta"]["iso"]) for l in doc["fields"]["legs"]],
-                         [("Singapore", "2026-09-14"), ("Auckland", "2026-10-06")])
+                         [("Cinder Reach", "2026-09-14"), ("Ember Quay", "2026-10-06")])
         self.assertEqual(self.st.line("KES-7408251")["eta"], None)          # still a draft
 
     # 89. a destination ETA that could be D/M or M/D is not guessed
     @unittest.skipUnless(PDF_OK, "pdfplumber not installed")
     def test_delay_pdf_ambiguous_eta_goes_to_human(self):
         self._booked()
-        lines = DELAY_NOTICE[:5] + ["Leg 2  Singapore -> Auckland   ETD 19 Sep 2026   ETA 06/10/2026"]
+        lines = DELAY_NOTICE[:5] + ["Leg 2  Cinder Reach -> Ember Quay   ETD 19 Sep 2026   ETA 06/10/2026"]
         res = self._fwd_mail(lines)
         self.assertTrue(res["unmatched"])
         self.assertIn("could be D/M or M/D", res["reason"])
@@ -1305,7 +1305,7 @@ class LongMailAndEvidence(unittest.TestCase):
         res = self._fwd_mail([l for l in DELAY_NOTICE if not l.startswith("Port of discharge")])
         self.assertTrue(res["unmatched"])
         self.assertIn("states no destination port", res["reason"])
-        self.assertIn("delay-notice-AKL1234567.pdf", res["reason"])
+        self.assertIn("delay-notice-EMQ1234567.pdf", res["reason"])
 
     # 91. the mail and the notice disagree on the ETA -> a human
     @unittest.skipUnless(PDF_OK, "pdfplumber not installed")
@@ -1314,7 +1314,7 @@ class LongMailAndEvidence(unittest.TestCase):
         res = self._fwd_mail(DELAY_NOTICE, body="Revised ETA 30 Sep 2026, see attached delay notice.\n"
                                                 "Your ref: PO 7408251")
         self.assertTrue(res["unmatched"])
-        self.assertIn("mail says ETA 2026-09-30 but delay-notice-AKL1234567.pdf line 6", res["reason"])
+        self.assertIn("mail says ETA 2026-09-30 but delay-notice-EMQ1234567.pdf line 6", res["reason"])
 
     # 92. a PDF read only in part is flagged, never treated as read
     def test_partly_read_pdf_is_flagged(self):
@@ -1341,7 +1341,7 @@ class LongMailAndEvidence(unittest.TestCase):
         e["attachments"] = [{"filename": "revised-schedule.pdf", "text": pdf_text(minimal_pdf(DELAY_NOTICE))}]
         res = intake.run_intake(self.st, e, NOW)
         self.assertTrue(res["unmatched"])
-        self.assertIn("destination ETA 06 Oct 2026 (Auckland, line 6)", res["reason"])
+        self.assertIn("destination ETA 06 Oct 2026 (Ember Quay, line 6)", res["reason"])
         self.assertEqual(self.st.events(), [])
 
     # 94. a thread over 16,000 characters: the newest reply is read, the quoted history is
@@ -1369,6 +1369,130 @@ class LongMailAndEvidence(unittest.TestCase):
         self.assertGreater(th["quoted_history_not_read"], 16000)
         self.assertEqual(th["chars"], th["newest_message_chars"] + th["quoted_history_not_read"])
 
+
+
+class RoundTwoEvidenceRoles(unittest.TestCase):
+    """Codex acceptance round 2 (2026-12-06): each counter-example that drafted a
+    wrong date or dropped a PO / batch number, now routed correctly."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.st = seed.build(os.path.join(self.tmp, "t.db"))
+
+    def tearDown(self):
+        self.st.close()
+
+    def _run(self, body, subject="Kestrel delivery", atts=None):
+        e = _with_atts(body, atts, subject=subject) if atts else _kestrel(body, subject=subject)
+        return intake.run_intake(self.st, e, NOW)
+
+    def _drafts(self, res):
+        out = {}
+        for eid in res["proposals"]:
+            ev = self.st.event(eid)
+            out[ev["line_id"]] = (ev["kind"], json.loads(ev["payload"]),
+                                  json.loads(ev["provenance"]).get("delivery_refs"))
+        return out
+
+    # 95. "P.O. No. 7409762" is the second PO: both POs keep their own deliveries
+    def test_po_no_spelling_is_a_po(self):
+        d = self._drafts(self._run("Delivery# 83140 for PO#7408251 is ready for collection.\n"
+                                   "Delivery# 83141 and 83142 for P.O. No. 7409762 are ready for collection."))
+        self.assertEqual((d["KES-7408251"][2], d["KES-7409762"][2]), (["83140"], ["83141", "83142"]))
+
+    # 96. a PO the supplier format can't read is never dropped silently
+    def test_unreadable_po_marker_goes_to_a_human(self):
+        res = self._run("PO 7408251 is ready for collection. PO 740825 will follow next week.")
+        self.assertTrue(res["unmatched"])
+        self.assertIn('names PO "PO 740825"', res["reason"])
+        self.assertEqual(self.st.events(), [])
+
+    # 97. "Delivery No." / "Delivery-" / "DN-" keep their numbers; either/or stays unassigned
+    def test_delivery_spellings_and_either_or(self):
+        for body in ("Delivery No. 83140 for PO:7408251 is ready for collection.\n"
+                     "Delivery No. 83141 and 83142 for Po_7409762 are ready for collection.",
+                     "Delivery-83140 for PO:7408251 is ready for collection.\n"
+                     "Delivery DN-83141 and DN-83142 for Po_7409762 are ready for collection."):
+            st = seed.build(":memory:")
+            res = intake.run_intake(st, _kestrel(body), NOW)
+            got = {st.event(e)["line_id"]: json.loads(st.event(e)["provenance"]).get("delivery_refs")
+                   for e in res["proposals"]}
+            self.assertEqual(got, {"KES-7408251": ["83140"], "KES-7409762": ["83141", "83142"]}, body)
+            st.close()
+        res = self._run("Delivery# 83140 is ready for collection under either PO#7408251 or Po_7409762. "
+                        "Please verify which order.")
+        self.assertTrue(res["unmatched"])
+        self.assertIn("83140 is offered to more than one PO", res["reason"])
+        self.assertEqual(res["extraction"].evidence["unassigned_deliveries"], ["83140"])
+        self.assertEqual(self.st.events(), [])
+
+    # 98. "ready to be shipped on" is ready, not shipped; a supplier's shipped date is an ETD
+    def test_ready_to_be_shipped_and_shipped_payload(self):
+        d = self._drafts(self._run("PO 7408251 is ready to be shipped on 21/09/2026."))
+        self.assertEqual(d["KES-7408251"][:2], ("ready_for_collection", {"ready_date": "2026-09-21"}))
+        st = seed.build(":memory:")
+        res = intake.run_intake(st, _kestrel("PO:7408251 shipped on 23/09/2026."), NOW)
+        self.assertEqual(json.loads(st.event(res["proposals"][0])["payload"]), {"etd": "2026-09-23"})
+        st.close()
+
+    # 99. a COMMERCIAL INVOICE named "confirmation-…": the title wins, a human checks,
+    #     and the payment due date is never a promise
+    def test_invoice_named_like_confirmation(self):
+        res = self._run("PO 7408251 confirmed. Please see attached documents.",
+                        atts=[("confirmation-83140.pdf", "COMMERCIAL INVOICE\nPO 7408251\nPayment due 28/11/2026"),
+                              ("packing-slip-83140.pdf", "PACKING SLIP\nPO 7408251")])
+        self.assertTrue(res["unmatched"])
+        self.assertIn("named like a order acknowledgement but its title says invoice", res["reason"])
+        self.assertEqual(self.st.events(), [])
+
+    # 100. "On … wrote:" + ">" quoted history: its old date is not this mail's promise
+    def test_quoted_history_date_is_not_read(self):
+        body = ("PO 7408251 confirmed. Date to be advised.\nOn Monday the fixture desk wrote:\n"
+                "> Former estimate was 17/02/2026.\n" + "> Packaging details.\n" * 870)
+        res = self._run(body)
+        self.assertTrue(res["unmatched"])
+        self.assertNotIn("2026-02-17", json.dumps(res["extraction"].__dict__, default=str))
+        self.assertGreater(res["extraction"].evidence["thread"]["quoted_history_not_read"], 16000)
+
+    # 101. "RDD-2026-10-19" (year first) is our requested date, never their promise
+    def test_year_first_rdd(self):
+        res = self._run("PO 7408251 confirmed. Your RDD-2026-10-19.")
+        self.assertTrue(res["unmatched"])
+        self.assertEqual(res["extraction"].requested[0]["iso"], "2026-10-19")
+        d = self._drafts(self._run("PO 7408251 confirmed for 24/09/2026. Your RDD-2026-10-19.",
+                                   subject="Kestrel delivery 2"))
+        self.assertEqual(d["KES-7408251"][:2], ("confirmed", {"promised_date": "2026-09-24"}))
+
+    # 102. delay notice: TBC / TBA / an old value / two destination ports -> a human, no date taken
+    @unittest.skipUnless(PDF_OK, "pdfplumber not installed")
+    def test_schedule_pending_old_and_two_ports(self):
+        legs = ["DELAY NOTICE", "Your ref: PO 7408251", "Port of discharge: Ember Quay",
+                "Leg 1  Lantern Bay -> Cinder Reach   ETD 14 Oct 2026   ETA 22 Oct 2026",
+                "Leg 2  Cinder Reach -> Ember Quay   ETD 23 Oct 2026"]
+        cases = {
+            "not known yet": legs + ["Destination ETA: TBC. Next review: 12 Nov 2026"],
+            "not known yet (line 7": legs + ["Previous destination ETA: 02 Nov 2026",
+                                             "Revised destination ETA: TBA"],
+            "more than one destination port": legs[:3] + ["Port of discharge: Cinder Reach"] + legs[3:-1]
+                                              + [legs[-1] + " ETA 09 Nov 2026"],
+        }
+        for why, lines in cases.items():
+            t = LongMailAndEvidence(methodName="runTest")
+            t.tmp, t.st = self.tmp, seed.build(":memory:")
+            t._booked()
+            n = len(t.st.events())
+            res = t._fwd_mail(lines)
+            self.assertTrue(res["unmatched"], why)
+            self.assertIn(why, res["reason"])
+            self.assertEqual(len(t.st.events()), n, why)
+            t.st.close()
+        t = LongMailAndEvidence(methodName="runTest")
+        t.tmp, t.st = self.tmp, seed.build(":memory:")
+        t._booked()
+        res = t._fwd_mail(legs[:2] + ["Discharge port (POD) = Ember Quay"] + legs[3:]
+                          + ["Destination ETA: 09 Nov 2026 (was 02 Nov 2026)"])
+        self.assertEqual(json.loads(t.st.event(res["proposals"][0])["payload"]), {"eta": "2026-11-09"})
+        t.st.close()
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -51,7 +51,9 @@ _NEUTRAL = [
      r"(?:delay(?:ed)?|late(?:ness)?)\s+(?:in\s+)?(?:repl\w*|respon\w*|getting\s+back|answer\w*|coming\s+back)",
      " apology "),
     (r"(?:sorry|apolog\w*)\s+for\s+the\s+(?:late|slow|delayed)\s+(?:reply|response|answer)", " apology "),
-    (r"ready\s+(?:for|to)\s+(?:dispatch|despatch|ship(?:ping)?)\b", " ready for collection "),
+    # "ready for dispatch", "ready to ship", "ready to be shipped / dispatched / collected"
+    (r"ready\s+(?:for|to)\s+(?:be\s+)?(?:dispatch(?:ed)?|despatch(?:ed)?|ship(?:ped|ping)?|sent|collected|picked\s+up)\b",
+     " ready for collection "),
     (r"packed\s+and\s+ready\b", " ready for collection "),
 ]
 LEAD_TIME = re.compile(r"\b(?:standard|usual|normal|quoted|current)?\s*lead[\s-]*times?\b"
@@ -61,7 +63,7 @@ LEAD_TIME = re.compile(r"\b(?:standard|usual|normal|quoted|current)?\s*lead[\s-]
 # missing; then the date is kept raw, never completed by guessing.
 REQUESTED = re.compile(
     r"\b(?:RDD|requested\s+(?:delivery\s+)?date|requested\s+by|your\s+required\s+date|required\s+by)"
-    r"\s*[-:#]?\s*(\d{1,2}[/.\-]\d{1,2}(?:[/.\-]\d{2,4})?)(?![/.\-]?\d)", re.I)
+    r"\s*[-:#]?\s*(\d{4}[/.\-]\d{1,2}[/.\-]\d{1,2}|\d{1,2}[/.\-]\d{1,2}(?:[/.\-]\d{2,4})?)(?![/.\-]?\d)", re.I)
 # word-bounded: "avoid storage charges" is not a "void", and a cancellation
 # CLAUSE in our own PO's T&C no longer reaches here at all (see documents.py)
 CANCEL_HINTS = [r"\bcancel", r"\bwithdr[ae]w", r"\bdo not ship", r"\bdo not dispatch",
@@ -116,7 +118,7 @@ def _latest_message(text):
     lines = (text or "").splitlines()
     for i, line in enumerate(lines):
         s = line.strip()
-        if re.match(r"^-+\s*Original Message\s*-+$", s, re.I):
+        if re.match(r"^-+\s*Original Message\s*-+$", s, re.I) or re.match(r"^On\s.+\bwrote:$", s, re.I):
             return "\n".join(lines[:i])
         if re.match(r"^From:\s*\S", s, re.I):
             lookahead = [l.strip() for l in lines[i + 1:i + 5]]
@@ -143,8 +145,28 @@ def _all_text(email, docs=None):
              ("body", _strip_signature(_latest_message(email.get("body", ""))))]
     for att, doc in zip(email.get("attachments", []), docs or []):
         if doc["kind"] == documents.ORDER_ACK:
-            parts.append((f"attachment:{att.get('filename', '?')}", att.get("text", "")))
+            # an acknowledgement's payment / invoice dates are terms, not a delivery promise
+            text = "\n".join(l for l in (att.get("text") or "").splitlines() if not _DOC_DATE_ROW.search(l))
+            parts.append((f"attachment:{att.get('filename', '?')}", text))
     return parts
+
+
+_DOC_DATE_ROW = re.compile(r"\b(?:payment\s+(?:due|terms|date)|due\s+date|invoice\s+date|amount\s+due|payable)\b", re.I)
+# a PO marker followed by digits; checked against the refs actually read (round 2)
+_PO_MARK = re.compile(r"(?:\bP\.?\s?O(?![a-z])\.?|\bpurchase\s+order\b)\s*(?:no\.?|number|nr\.?|ref\.?)?\s*[-#:_]?\s*(\d[\d\-]{2,})", re.I)
+
+
+def _unread_po_marks(ex, parts):
+    """A number written after "PO"/"P.O."/"purchase order" that no ref was read
+    from is an order the mail names and we would otherwise silently drop."""
+    read = {re.sub(r"\D", "", r) for r in ex.refs} | {re.sub(r"\D", "", r.split("-")[0]) for r in ex.refs}
+    for where, text in parts:
+        for m in _PO_MARK.finditer(_unquoted(text or "")):
+            digits = re.sub(r"\D", "", m.group(1))
+            if digits not in read:
+                ex.flag(f"{where} names PO \"{m.group(0).strip()}\", which could not be read as a PO "
+                        f"of this supplier — a human checks which orders the mail is about")
+                return
 
 
 def _unquoted(text):
@@ -154,7 +176,9 @@ def _unquoted(text):
 
 def _sentences(parts):
     for _, text in parts:
-        for chunk in re.split(r"(?<=[.!?])\s+|\n", _unquoted(text)):
+        # "Delivery No. 83140", "P.O. No. 7409762": an abbreviation's full stop ends no sentence
+        for chunk in re.split(r"(?<=[.!?])(?<![Nn]o\.)(?<![Nn]r\.)(?<!Ref\.)(?<!ref\.)(?<!\bO\.)(?<!\bo\.)\s+|\n",
+                              _unquoted(text)):
             if chunk.strip():
                 yield chunk
 
@@ -211,7 +235,7 @@ def _history(ex, email):
     """Only the newest message of a thread is evidence. How much quoted history
     was left unread is recorded, so a long thread is never cut silently."""
     body = email.get("body", "") or ""
-    latest = _latest_message(body)
+    latest = _unquoted(_latest_message(body))
     ex.evidence["thread"] = {"chars": len(body), "newest_message_chars": len(latest),
                              "quoted_history_not_read": len(body) - len(latest)}
 
@@ -252,8 +276,17 @@ def _requested_dates(ex, where, text, prof):
 
 
 # "Delivery# 20511", "Delivery No. 20512, 20513", "deliveries 20512 & 20513"
-_DELIVERY = re.compile(r"\bdeliver(?:y|ies)\s*(?:no\.?|number|ref\.?|#)?\s*[:#]?\s*(\d{4,8})\b", re.I)
-_DELIVERY_MORE = re.compile(r"\s*(?:,|and|&|\+|/)\s*(?:deliver(?:y|ies)\s*(?:no\.?|number|#)?\s*[:#]?\s*)?(\d{4,8})\b", re.I)
+# "Delivery-20511", "Delivery DN-20511" (round 2)
+_DELIVERY = re.compile(r"\bdeliver(?:y|ies)\s*(?:no\.?|number|ref\.?|#)?\s*[-:#]?\s*(?:DN[-\s]?)?(\d{4,8})\b", re.I)
+_DELIVERY_MORE = re.compile(r"\s*(?:,|and|&|\+|/)\s*(?:deliver(?:y|ies)\s*(?:no\.?|number|#)?\s*[-:#]?\s*)?"
+                            r"(?:DN[-\s]?)?(\d{4,8})\b", re.I)
+# a delivery marker followed by something numeric: if _DELIVERY did not read it,
+# a batch number exists that we could not tie to anything — reported, not dropped
+# (an upper-case prefix like "DNX/" only; "delivery in 2 weeks" or a date is not one)
+_DELIVERY_MARK = re.compile(r"\b[Dd]eliver(?:y|ies)\s*(?:[Nn][Oo]\.?|[Nn]umber|[Rr]ef\.?|#)?\s*[-:#]?\s*"
+                            r"(?:[A-Z]{1,4}[-/.\s]?)?\d{4,}(?![\d/.\-]?\d)")
+# "under either PO A or PO B", "please verify which order": offered to two POs, owned by neither
+_EITHER = re.compile(r"\beither\b|\bverify\s+which\b|\bnot\s+sure\s+which\b|\bwhich\s+(?:po|order)\b", re.I)
 
 
 def _deliveries(ex, parts, prof):
@@ -283,7 +316,15 @@ def _deliveries(ex, parts, prof):
                 ds.append((more.start(1), more.group(1)))
                 end = more.end()
         ds = [(i, d) for i, d in ds if d not in refs]
+        if len(_DELIVERY_MARK.findall(s)) > len(_DELIVERY.findall(s)):
+            ex.flag(f"a delivery number could not be read in \"{s.strip()[:120]}\" — needs a human")
         if not ds:
+            continue
+        if len(ex.refs) > 1 and _EITHER.search(s):
+            un = ex.evidence.setdefault("unassigned_deliveries", [])
+            un += [d for _, d in ds if d not in un]
+            ex.flag(f"delivery {', '.join(d for _, d in ds)} is offered to more than one PO "
+                    f"(\"{s.strip()[:120]}\") — unassigned until a human decides")
             continue
         p_pos = [(m.start(), find[0][0]) for m in re.finditer(prof["ref_regex"], s, re.I)
                  for find in [documents.find_refs(m.group(0), prof)] if find and find[0][0] in refs]
@@ -457,11 +498,19 @@ def extract(email):
 
     if ex.refs:
         _deliveries(ex, parts, prof)
+    _unread_po_marks(ex, parts)
+    for d in docs:
+        if d.get("kind_conflict"):
+            c = d["kind_conflict"]
+            name = lambda k: k.replace("_ack", " acknowledgement").replace("_", " ")
+            ex.flag(f"attachment {d['filename']} is named like a {name(c['filename'])} but its title says "
+                    f"{name(c['title'])} — read as {name(d['kind'])}; a human checks before anything is written")
 
     # --- dates (reconcile / flag the D-M vs M-D trap) ---
     parsed = []
     for where, text in parts:
-        text = _requested_dates(ex, where, text or "", prof)
+        # reply-quoted lines (">") are old messages: never a date of this one
+        text = _requested_dates(ex, where, _unquoted(text or ""), prof)
         if LEAD_TIME.search(text):
             ex.lead_time_only = True
         for tok in re.findall(r"\d{1,4}[/.\-]\d{1,2}[/.\-]\d{2,4}", text or ""):
