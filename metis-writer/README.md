@@ -98,6 +98,40 @@ the provenance (`show <id>`) before approving.
 - **No accuracy claim.** Confidence scores are heuristic. A "95% correct on
   N emails" number needs a labelled golden set (the trust stage).
 
+## Run it on your own mail (local only)
+
+Your suppliers, POs and mail never go into this repository. Keep them in a
+folder outside it and point Metis there:
+
+```bash
+mkdir -p ~/metis-local && cd metis-writer
+export METIS_DB=~/metis-local/metis.db              # your database, not the demo one
+export METIS_PROFILES=~/metis-local/profiles.json   # your supplier profiles
+python3 -m metis.cli init --empty                   # no demo lines
+python3 -m metis.cli add-line ACM-1234567 ACME 1234567 56 2026-06-20 --desc "what was ordered"
+python3 -m metis.cli intake ~/metis-local/mail/01-confirmation.msg   # one file at a time, oldest first
+python3 -m metis.cli drafts && python3 -m metis.cli show 1
+python3 -m metis.cli approve 1 --by me --now 2026-06-24      # or reject 1 --reason "…"
+python3 -m metis.cli exceptions --now 2026-06-30
+python3 -m metis.cli inbox                                    # every mail read, and what became of it
+```
+
+`profiles.json` holds the same keys as the codename profiles in
+`metis/profiles.py` (copy KESTREL's and change name, match, ref_regex, wedge):
+
+```json
+{"suppliers":  {"ACME": {"name": "…", "match": ["a word every supplier mail has, e.g. its domain"],
+                          "ref_regex": "(?:(?:PO|ORDERS?)[\\s_#:]*)?(?<![\\d-])\\d{7}(?!\\d)",
+                          "ref_normalize": "numeric-core", "ref_level": "po", "date_format": "DMY",
+                          "wedge": "ship", "confirm_sla_days": 5, "booking_sla_days": 2,
+                          "incoterm": "EXW", "ship_complete": false}},
+ "forwarders": {"FWD": {"name": "…", "match": ["forwarder domain"], "date_format": "DMY"}},
+ "own_domains": ["@your-company-domain"]}
+```
+
+`metis-writer/local/` is git-ignored if you prefer to keep the file there.
+Delete the folder when you are done.
+
 ## Privacy
 
 All names are codenames (Cascade Drive Systems, Helix Anchoring). No real supplier,

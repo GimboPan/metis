@@ -23,7 +23,8 @@ from . import seed, intake, timer
 from .store import Store
 from .emailfmt import parse_file
 
-DB = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "metis.db")
+# METIS_DB keeps a real run's database apart from the demo one (both git-ignored under data/)
+DB = os.environ.get("METIS_DB") or os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "metis.db")
 TODAY = "2026-06-30"   # pinned default so the demo is deterministic
 
 
@@ -34,12 +35,31 @@ def _store():
 
 
 def cmd_init(a):
-    os.makedirs(os.path.dirname(DB), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(DB)), exist_ok=True)
     if os.path.exists(DB):
         os.remove(DB)
+    if getattr(a, "empty", False):
+        st = Store(DB)
+        st.init_schema()
+        print(f"empty database -> {DB}  (add your lines with `add-line`)")
+        return
     st = seed.build(DB)
     print(f"seeded {len(st.lines())} delivery lines -> {DB}")
     cmd_lines(a, st)
+
+
+def cmd_add_line(a):
+    """One delivery line of a real PO, for a local run. The supplier must be a profile
+    (a codename one, or yours in the local profiles file)."""
+    from . import profiles
+    if not profiles.get(a.supplier):
+        raise ValueError(f"no supplier profile '{a.supplier}' — add it to {profiles._local_path()}")
+    st = _store()
+    with st.transaction():
+        st.add_line(a.line_id, a.supplier, a.po_ref, a.line_ref or a.po_ref, a.desc, a.qty,
+                    a.order_date, a.item_code)
+    print(f"added {a.line_id}: {a.supplier} PO {a.po_ref} / {a.line_ref or a.po_ref}, qty {a.qty}, "
+          f"ordered {a.order_date}")
 
 
 def _doc_summary(d):
@@ -247,7 +267,14 @@ def main(argv=None):
     def add_now(sp):
         sp.add_argument("--now", default=TODAY, help="ISO date; reproducible runs")
 
-    sub.add_parser("init").set_defaults(fn=cmd_init)
+    sp = sub.add_parser("init"); sp.add_argument("--empty", action="store_true",
+                                                 help="no demo lines: for your own POs (add-line)")
+    sp.set_defaults(fn=cmd_init)
+    sp = sub.add_parser("add-line", help="add one delivery line of your own PO")
+    sp.add_argument("line_id"); sp.add_argument("supplier"); sp.add_argument("po_ref")
+    sp.add_argument("qty", type=int); sp.add_argument("order_date")
+    sp.add_argument("--line-ref", default=None); sp.add_argument("--desc", default="")
+    sp.add_argument("--item-code", default=None); sp.set_defaults(fn=cmd_add_line)
     sp = sub.add_parser("intake"); sp.add_argument("file")
     sp.add_argument("--now", default=None, help="ISO date; default = the mail's own sent date")
     sp.set_defaults(fn=cmd_intake)

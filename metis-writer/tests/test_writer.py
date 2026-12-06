@@ -1940,5 +1940,50 @@ class RoundFourIdentity(unittest.TestCase):
         self.assertFalse(res["proposals"] and not res["duplicate"], res["reason"])
 
 
+class LocalRun(unittest.TestCase):
+    """Running on your own mail: a supplier profile from a local (git-ignored) file,
+    an empty database, and your PO lines added one by one."""
+
+    def test_local_profile_and_lines(self):
+        import contextlib
+        import io
+        import tempfile
+        from metis import cli, profiles
+        tmp = tempfile.mkdtemp()
+        prof = os.path.join(tmp, "profiles.json")
+        with open(prof, "w") as f:
+            json.dump({"suppliers": {"OSPREY": {**profiles.PROFILES["KESTREL"], "name": "Osprey Fixtures",
+                                                "match": ["osprey-fixture"]}},
+                       "own_domains": ["@ourdesk.example"]}, f)
+        saved = (dict(profiles.PROFILES), list(profiles.LOCAL_OWN), cli.DB)
+        try:
+            profiles.load_local(prof)
+            self.assertEqual(profiles.detect_party("Me <me@ourdesk.example>")[0], "own")
+            cli.DB = os.path.join(tmp, "own.db")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cli.main(["init", "--empty"])
+                cli.main(["add-line", "OSP-7712001", "OSPREY", "7712001", "12", "2026-09-01", "--desc", "Fixture unit"])
+                with self.assertRaises(SystemExit):
+                    cli.main(["add-line", "X-1", "NOBODY", "1", "1", "2026-09-01"])
+            from metis.store import Store
+            st = Store(cli.DB)
+            self.assertEqual([l["line_id"] for l in st.lines()], ["OSP-7712001"])
+            from email.message import EmailMessage
+            m = EmailMessage()
+            m["From"], m["To"], m["Subject"] = "Dispatch <dispatch@osprey-fixture.example>", "me@ourdesk.example", "Order 7712001"
+            m["Date"] = "Fri, 18 Sep 2026 10:00:00 +0000"
+            m.set_content("PO 7712001 is ready for collection.")
+            path = os.path.join(tmp, "r.eml")
+            with open(path, "wb") as f:
+                f.write(bytes(m))
+            res = intake.run_intake(st, parse_file(path), NOW, "r.eml")
+            self.assertEqual(st.event(res["proposals"][0])["kind"], "ready_for_collection")
+            st.close()
+        finally:
+            profiles.PROFILES.clear(); profiles.PROFILES.update(saved[0])
+            profiles.LOCAL_OWN[:] = saved[1]; cli.DB = saved[2]
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

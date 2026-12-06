@@ -75,10 +75,39 @@ FORWARDERS = {
 }
 
 
+# --- local profiles: your own suppliers, kept OFF the repo ------------------------
+# A JSON file at $METIS_PROFILES, else metis-writer/local/profiles.json (git-ignored):
+#   {"suppliers":  {"ACME": {<same keys as KESTREL above>}},
+#    "forwarders": {"FWD1": {"name": "...", "match": ["fwd-domain"], "date_format": "DMY"}},
+#    "own_domains": ["@yourcompany.example"]}
+# Entries are added to (and may override) the codename profiles at import time.
+def _local_path():
+    import os
+    return os.environ.get("METIS_PROFILES") or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "local", "profiles.json")
+
+
+def load_local(path=None):
+    import json
+    import os
+    path = path or _local_path()
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    PROFILES.update(data.get("suppliers") or {})
+    FORWARDERS.update(data.get("forwarders") or {})
+    LOCAL_OWN[:] = [d.lower() for d in data.get("own_domains") or []]
+    return data
+
+
+LOCAL_OWN = []
+
+
 def own_match():
     import os
     extra = [x.strip().lower() for x in os.environ.get("METIS_OWN_DOMAINS", "").split(",") if x.strip()]
-    return [m.lower() for m in OWN["match"]] + extra
+    return [m.lower() for m in OWN["match"]] + extra + LOCAL_OWN
 
 
 def detect_party(sender: str):
@@ -103,3 +132,6 @@ def detect_supplier(text: str):
 
 def get(supplier_id):
     return PROFILES.get(supplier_id)
+
+
+load_local()
