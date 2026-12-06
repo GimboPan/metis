@@ -269,6 +269,23 @@ the dashboard's `Engine.intake` in `app/lib/ai.js`, a separate parser):
   date quoted back. It is not an item code, never a supplier promise, and with
   no year it stays raw (`iso: null`). Kept as `buyer_requested_dates`.
 
+Second acceptance round (same day), each a counter-example that drafted a
+wrong date or dropped a PO:
+
+- `P.O. No. 7409762`, `PO Number`, `Purchase Order` are POs too, and a PO
+  marker whose number can't be read sends the whole mail to a human (on the
+  dashboard this used to put the second PO's ETA on the first).
+- "Ready to be shipped / dispatched on <date>" is a ready date. A supplier's
+  "shipped on <date>" is drafted as `etd`, never as a promised date.
+- `Delivery No. 83140`, `Delivery-83140`, `DN-83140` keep their numbers; a
+  batch offered to "either PO A or PO B" stays unassigned; an unreadable batch
+  number is reported.
+- An attachment's own title outranks its file name: `confirmation-1.pdf`
+  titled COMMERCIAL INVOICE is an invoice, and the disagreement goes to a
+  human. A payment-due line is never a promise.
+- "On … wrote:" ends the newest message; `>` lines are never read for dates.
+- `RDD-2026-10-19` (year first) is ours too.
+
 ## Long mail and attachment evidence (added 2026-12-06)
 
 - **Long threads.** Only the newest message of a thread is evidence (as
@@ -290,6 +307,10 @@ the dashboard's `Engine.intake` in `app/lib/ai.js`, a separate parser):
   ETAs, or a mail that disagrees with the notice: all go to a human, with
   that reason. A supplier's (not a forwarder's) delay notice moves the
   arrival, not the promise, so it goes to a human with the ETA it states.
+  Also to a human (second round): a destination ETA that is not known yet
+  ("TBC", "TBA", "to be advised" — a "next review" date is never taken in its
+  place), a value labelled previous / old / original, and two different
+  discharge ports. "Discharge port (POD) = X" is read as the destination.
 - **PDF page cap.** PDFs are read up to 50 pages. A longer one is flagged
   ("only the first 50 of N pages were read") and goes to a human. It is never
   treated as fully read.
