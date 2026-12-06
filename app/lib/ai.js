@@ -11,12 +11,12 @@ const poId = m => 'PO-'+m[1]+(m[2]||'');
 // Item codes. RDD/ETA/ETD/INV… are labels, not items; "RDD-19/10" is a date.
 const REF = /\b(?!(?:PO|SH|RDD|ETA|ETD|ETR|INV|CI|PL|DN|ASN)-)([A-Z]{2,6}-[A-Z0-9]{1,8})\b(?![/.]\d)/g;
 // The BUYER's requested delivery date quoted back. Never a supplier promise; with no year it stays raw.
-const REQUESTED = /\b(?:RDD|requested\s+(?:delivery\s+)?date|requested\s+by|required\s+by)\s*[-:#]?\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[/.]\d{1,2}(?:[/.]\d{2,4})?)(?![/.]?\d)/gi;
+const REQUESTED = /\b(?:(?:buyer'?s?\s+)?requested\s+(?:delivery\s+|arrival\s+)?(?:date|ETA)(?:\s*\(\s*RDD\s*\))?(?:\s+(?:was|is))?|RDD|requested\s+by|required\s+by)\s*[-:#=]?\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[/.]\d{1,2}(?:[/.]\d{2,4})?)(?![/.]?\d)/gi;
 // Rows that belong to a commercial invoice / packing slip: evidence, never a schedule.
 const DOC_ROW = /^\s*(?:[-*\u2022]\s*)?(?:commercial\s+invoice|invoice|packing\s+(?:slip|list)|pro-?\s*forma)\b|\b(?:invoice\s+date|payment\s+due|due\s+date|amount\s+due|payment\s+terms)\b/i;
 const DOC_KIND = t => /packing\s+(?:slip|list)/i.test(t)?'packing_slip':'commercial_invoice';
 // "ready for dispatch", "ready to ship", "ready to be shipped / dispatched / collected": READY, not moved.
-const READY_PHRASE = /ready\s+(?:for|to)\s+(?:be\s+)?(?:dispatch(?:ed)?|despatch(?:ed)?|ship(?:ped|ping)?|sent|collected|picked\s+up)\b/gi;
+const READY_PHRASE = /ready\s+(?:for|to)\s+(?:be\s+)?(?:(?:load(?:ed)?|pack(?:ed)?|label(?:l?ed)?|palleti[sz]ed?|picked)\s+(?:and|&)\s+)?(?:dispatch(?:ed)?|despatch(?:ed)?|ship(?:ped|ping)?|sent|collected|picked\s+up)\b/gi;
 // Phrases whose words would vote for the wrong type: a packing slip is not a schedule slip,
 // "delay in replying" is about the reply, "ready for dispatch" is ready (not dispatched).
 const NEUTRAL = [[/packing\s+(?:slip|list)s?/gi,' packdoc '],
@@ -24,14 +24,14 @@ const NEUTRAL = [[/packing\s+(?:slip|list)s?/gi,' packdoc '],
  [/(?:sorry|apolog\w*)\s+for\s+the\s+(?:late|slow|delayed)\s+(?:reply|response)/gi,' apology '],
  [READY_PHRASE,' ready for collection ']];
 // "Delivery# 83140", "Delivery No. 83140", "Delivery-83140", "Delivery DN-83140", "deliveries 83141 and DN-83142"
-const DELIVERY = /\bdeliver(?:y|ies)\s*(?:no\.?|number|ref\.?|#)?\s*[-:#]?\s*(?:DN[-\s]?)?(\d{4,8})\b((?:\s*(?:,|and|&|\+|\/)\s*(?:deliver(?:y|ies)\s*(?:no\.?|#)?\s*[-:#]?\s*)?(?:DN[-\s]?)?\d{4,8}\b)*)/gi;
+const DELIVERY = /\bdeliver(?:y|ies)\s*(?:no\.?|number|ref\.?|#)?\s*[-:#]?\s*(?:DN[-\s]?)?(\d{4,8})\b(?![-/.]\d)((?:\s*(?:,|and|&|\+|\/)\s*(?:deliver(?:y|ies)\s*(?:no\.?|#)?\s*[-:#]?\s*)?(?:DN[-\s]?)?\d{4,8}\b(?![-/.]\d))*)/gi;
 // A delivery marker followed by something numeric. If DELIVERY did not read it, a batch number
 // exists that we could not tie to anything: it is reported, never dropped.
 // (an upper-case prefix like "DNX/" only; "delivery in 2 weeks" or a date is not one)
-const DELIVERY_MARKS = /\b[Dd]eliver(?:y|ies)\s*(?:[Nn][Oo]\.?|[Nn]umber|[Rr]ef\.?|#)?\s*[-:#]?\s*(?:[A-Z]{1,4}[-/.\s]?)?\d{4,}(?![\d/.\-]?\d)/g;
+const DELIVERY_MARKS = /\b[Dd]eliver(?:y|ies)\s*(?:[Nn][Oo]\.?|[Nn]umber|[Rr]ef\.?|#)?\s*[-:#]?\s*(?:[A-Z]{1,4}[-/.\s]?)?\d{4,}(?![\d/.\-]?\d)(?!-\d)/g;
 // "under either PO A or PO B", "please verify which order": a batch offered to two POs is
 // unassigned, not shared.
-const EITHER = /\beither\b|\bverify\s+which\b|\bnot\s+sure\s+which\b|\bwhich\s+(?:PO|order)\b|\b(?:P\.?O\.?|order)\s*[-#:_]?\s*\d+\s+or\s+(?:P\.?O\.?|order|\d)/i;
+const EITHER = /\beither\b(?=[^.\n]{0,40}?\b(?:P\.?O|order|purchase)(?![a-z]))|\bverify\s+which\b|\bnot\s+sure\s+which\b|\bwhich\s+(?:PO|order)\b|\b(?:P\.?O\.?|order)\s*[-#:_]?\s*\d+\s+or\s+(?:P\.?O\.?|order|\d)/i;
 const ISO = /\b\d{4}-\d{2}-\d{2}\b/g;
 const validDate = s => /^\d{4}-\d{2}-\d{2}$/.test(s) && Number.isFinite(Date.parse(s+'T00:00:00Z')) && new Date(s+'T00:00:00Z').toISOString().slice(0,10)===s;
 const number = s => Number(s.replace(/,/g,''));
@@ -92,6 +92,10 @@ function unreadPoMarks(text){
     if(spans.some(([a,b])=>m.index>=a&&m.index<b))continue;
     const next=text.slice(m.index+m[0].length,m.index+m[0].length+6);
     if(new RegExp('^[\\s:#-]*'+PO_MARK,'i').test(next))continue;
+    // "thank you for your purchase order." names no order: only a marker followed by a
+    // number or code ("PO#QZ-91", "P.O. AB/91") is an order we failed to read.
+    const tail=text.slice(m.index+m[0].length,m.index+m[0].length+16);
+    if(!/^\s*(?:no\.?|number|nr\.?|ref\.?)?\s*[-#:_]?\s*[A-Z0-9][A-Z0-9\/._-]{0,10}?\d/i.test(tail))continue;
     out.push(text.slice(m.index,m.index+24).replace(/\s+/g,' ').trim());
   }
   return out;
@@ -112,8 +116,52 @@ export function splitThread(text){
   const latest=cut<0?t:rows.slice(0,cut).join('\n');
   return {latest,historyChars:cut<0?0:t.length-latest.length};
 }
+// ---- Auto-write whitelist (acceptance round 3) ----
+// Reading free text is never complete: every phrase rule invites the next phrasing. So the
+// reader may PROPOSE from any wording, but an order line is changed without a human only when
+// the newest message has exactly the shape below. Everything else becomes an approval item.
+//   fact line : [PO-26045[:]] HX-IR41 qty 400 [confirmed] [unit price USD 26.40] [ETD 2026-06-14] ETA [Place] 2026-06-21
+//               (also "| qty 400 |" table cells and "confirmed for delivery [on] 2026-06-21")
+//   PO line   : "PO-26045", "PO-26045:", "Confirming PO-26045:", "PO-26045 all lines confirmed as scheduled."
+//   other line: words only — no digits — and none of the words in RISK.
+const ISO_D = String.raw`\d{4}-\d{2}-\d{2}`;
+const ID = String.raw`PO-\d{4,7}(?:-\d+)?`;
+const CANON_FACT = new RegExp(String.raw`^(?:${ID}\s*:?\s+)?[A-Z]{2,6}-[A-Z0-9]{1,8}\s*\|?\s*qty\s*\|?\s*\d{1,7}(?:\s+confirmed)?`+
+  String.raw`(?:\s*[|,.]?\s*(?:unit\s+price\s+)?(?:USD|GBP|NZD|EUR)\s*[$£€]?\s*\d+(?:\.\d{1,4})?)?`+
+  String.raw`(?:\s*[|,.]?\s*ETD\s*:?\s*${ISO_D})?`+
+  String.raw`\s*[|,.]?\s*(?:ETA(?:\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)?\s*:?|for\s+delivery(?:\s+on)?)\s+${ISO_D}\s*\.?$`,'i');
+const CANON_PO = new RegExp(String.raw`^(?:(?:we\s+)?confirm(?:ing)?\s+)?${ID}\s*:?(?:\s+(?:is\s+)?(?:confirmed|all\s+lines\s+confirmed(?:\s+as\s+scheduled)?|confirmed\s+as\s+scheduled))?\s*\.?$`,'i');
+// Words that change what a date or quantity means. A line of plain words carrying none of
+// these cannot alter the fact lines; one that carries any of them needs a human reader.
+const RISK = /\b(?:not|never|no|none|unknown|unable|cannot|can't|won't|isn't|aren't|wasn't|tb[acd]|pending|unconfirmed|to\s+be\s+(?:advised|confirmed|determined)|maybe|possibly|perhaps|approx\w*|estimated?|tentative\w*|ready|ship\w*|dispatch\w*|despatch\w*|load\w*|collect\w*|pick(?:ed|ing)?\s*up|rdd|request\w*|requir\w*|buyer\w*|previous\w*|prior|old|original\w*|earlier|withdr\w*|cancel\w*|void\w*|supersed\w*|replac\w*|revis\w*|amend\w*|updat\w*|chang\w*|correct\w*|delay\w*|late|later|slip\w*|resched\w*|postpon\w*|push\w*|either|instead|partial\w*|split|remain\w*|balance|back-?order\w*|short\w*|invoice\w*|payment|packing|pric(?:e|es|ing)|cost\w*|lead\s*times?|weeks?|months?|days?|eta|etd|hold|stop\w*|recall\w*|quality|problem\w*|error\w*|mistake\w*|wrong|except|unless|subject\s+to)\b/i;
+function autoWhitelist(latest){
+  const blocked=[];let risky=false,facts=0;
+  for(const raw of latest.split('\n')){
+    const r=raw.trim();if(!r)continue;
+    const header=/^(subject|from|to|cc|sent|date):/i.test(r);
+    if(header){if(/^subject:/i.test(r)&&RISK.test(r)){blocked.push(r);risky=true;}continue;}
+    if(CANON_FACT.test(r)){facts++;continue;}
+    if(CANON_PO.test(r))continue;
+    if(!/\d/.test(r)&&!RISK.test(r))continue;
+    blocked.push(r);if(RISK.test(r))risky=true;
+  }
+  return {ok:!blocked.length,risky,blocked:blocked.map(b=>b.slice(0,160)),facts};
+}
+// "PO-26045/A", "PO-26045-B": a suffix the reader cannot carry. "PO-26045 and 26047": a list.
+function poShapes(text){
+  const out=[];
+  for(const m of text.matchAll(PO)){
+    const after=text.slice(m.index+m[0].length,m.index+m[0].length+24);
+    if(/^(?:\/[A-Za-z0-9]|-[A-Za-z]|[A-Za-z])/.test(after))out.push(`PO reference "${text.slice(m.index,m.index+m[0].length+3).trim()}…" has a suffix that cannot be read — a human must check which order; nothing was written.`);
+    else if(/^\s*(?:,|&|\+|\/|\band\b|\bor\b)\s*(?:no\.?\s*|#\s*)?\d{4,7}\b/i.test(after))out.push(`"${text.slice(m.index,m.index+m[0].length+14).replace(/\s+/g,' ').trim()}…" names more than one order — a human must split it per PO; nothing was written.`);
+  }
+  return out;
+}
 export async function extract(text) {
-  const full=splitThread(text).latest;
+  // Lines quoted with ">" are earlier messages: never read as current evidence.
+  const split=splitThread(text).latest;
+  const quoted=split.split('\n').filter(r=>/^\s*>/.test(r));
+  const full=split.split('\n').filter(r=>!/^\s*>/.test(r)).join('\n');
   // a "---ATTACHMENT: name---" section is a document: kept as evidence, never read as schedule lines
   const [mailPart,...attParts]=full.split(/\n-{3}\s*ATTACHMENT:\s*/i);
   const documents=attParts.map(a=>{const [name,...rest]=a.split('\n');return {kind:DOC_KIND(name+' '+rest.join(' ')),name:name.replace(/-{3}\s*$/,'').trim(),text:rest.join('\n').trim()};});
@@ -124,6 +172,7 @@ export async function extract(text) {
   const delivery=deliveriesByPo(body.split('\n'),refs);
   if(refs.length>1)issues.push(`${refs.length} POs in one message (${refs.map(r=>r+(delivery.byPo[r]?.length?': delivery '+delivery.byPo[r].join(', '):': no delivery number')).join('; ')}) — split it per PO; nothing was written.`);
   else if(!refs.length)issues.push('No supported PO reference found.');
+  issues.push(...poShapes(body));
   const unreadPo=unreadPoMarks(body);
   if(unreadPo.length)issues.push(`A PO reference could not be read ("${unreadPo[0]}…"); the message may be about ${refs.length?'more orders than '+refs.join(', '):'an order we cannot identify'} — a human must check; nothing was written.`);
   if(delivery.unassigned.length)issues.push(`Delivery ${delivery.unassigned.join(', ')} is offered to more than one PO (${refs.join(' or ')}) — unassigned until a human decides.`);
@@ -169,6 +218,8 @@ export async function extract(text) {
   const readyOnly=lines.length&&lines.every(l=>l.ready_date&&!l.ship_date&&!l.arrival_date);
   const message_type=!lines.length&&!confirmAll&&documents.length?'documents':lines.some(l=>l.unit_price!=null)&&/price|价/i.test(typed)?'confirmation_with_price':/split|partial|remaining|balance/i.test(typed)?'split_confirmation':/\bdelay(?:ed|s)?\b|\bslip(?:s|ped|page)?\b|revised ETA|\breschedul/i.test(typed)?'date_change':readyOnly||/ready for collection|ready for pick ?up|packed and ready/i.test(typed)&&!lines.some(l=>l.ship_date)?'ready_notice':'confirmation';
   const data={schema_version:2,po_number:refs.length===1?refs[0]:null,po_refs:refs,deliveries:delivery.byPo,unassigned_deliveries:delivery.unassigned,confirm_all:confirmAll,message_type,lines,documents,requested_dates:requested,lead_time_only:!lines.some(l=>l.ship_date||l.arrival_date||l.ready_date)&&/\blead[\s-]*times?\b|\b\d+\s*weeks?\b|\b(?:two|three|four|five|six|eight)\s+weeks?\b/i.test(scheduleText),issues:[...new Set(issues)],source_text:body};
+  data.whitelist=autoWhitelist(mailPart);
+  data.quoted_history_chars=quoted.join('\n').length;
   if(!lines.length&&!confirmAll)data.issues.push(documents.length?`Documents only (${[...new Set(documents.map(d=>d.kind.replace('_',' ')))].join(', ')}): documents never change a delivery date; nothing was written.`:'No complete item lines were extracted.');
   return {data,engine:'offline-rules-v2'};
 }

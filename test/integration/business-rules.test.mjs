@@ -82,9 +82,13 @@ test('"P.O. No." is a PO too: a second PO is never dropped and its ETA never lan
  assert.equal(r.autoCount,0);assert.equal(changed,false);
 });
 test('a PO marker that cannot be read sends the whole message to a human',async()=>{
- const {r,x,changed}=await intake('Subject: Fixture note\nPO-26045 HX-IR41 qty 400 ETA 2026-06-21. Balance on P.O. ref to follow.');
+ const {r,x,changed}=await intake('Subject: Fixture note\nPO-26045 HX-IR41 qty 400 ETA 2026-06-21. Balance on P.O. ref QZ-91 to follow.');
  assert(x.issues.some(i=>/A PO reference could not be read/.test(i)));
  assert.equal(r.autoCount,0);assert.equal(changed,false);
+ // a marker with no number names no order (round 3) — but "balance … to follow" is off the whitelist
+ const vague=await intake('Subject: Fixture note\nPO-26045 HX-IR41 qty 400 ETA 2026-06-21. Balance on P.O. ref to follow.');
+ assert(!vague.x.issues.some(i=>/A PO reference could not be read/.test(i)));
+ assert.equal(vague.r.autoCount,0);assert.equal(vague.changed,false);
  const intro=await intake('Subject: Fixture note\nPurchase Order PO-26045: HX-IR41 qty 400 ETA 2026-06-30.');
  assert(!intro.x.issues.some(i=>/could not be read/.test(i)));     // "Purchase Order PO-…" is one reference
 });

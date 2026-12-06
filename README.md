@@ -20,6 +20,12 @@ lets a human approve every change.
 - **Refuse to be confidently wrong.** An ambiguous date, a second PO the message
   doesn't explain, a document that disagrees with the mail — any of these routes
   to a human instead of producing a plausible-looking bad update.
+- **A narrow whitelist for automatic writes.** The dashboard reads any wording,
+  but changes an order line on its own only when the newest message has the
+  canonical shape (`PO-26045 HX-IR41 qty 400 [confirmed] [ETD …] ETA 2026-06-21`,
+  "all lines confirmed as scheduled", plain greeting lines). Anything else is an
+  approval item; wording that can change what a date means (not, previous,
+  ready, RDD …) is a follow-up with no proposed value.
 - **Silence is an exception.** A PO nobody has confirmed, or goods ready for
   collection that nobody has booked, surfaces on its own once its window passes.
 - **Every change is traceable.** State is replayed from an event log; each event
